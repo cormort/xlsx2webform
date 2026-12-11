@@ -1703,8 +1703,8 @@ async function projectUpload(file){
     if(!file.name.match(/\.xlsx?$/i)){toast('請選擇 .xlsx 檔案',1);return}
     const email=document.getElementById('project-email').value.trim();
     const password=document.getElementById('project-password').value.trim();
-    if(!email||!password){
-        toast('請先輸入 Email 與專案編輯密碼！',1);
+    if(!email){
+        toast('請先輸入 Email！',1);
         return;
     }
     const customName = (document.getElementById('project-name-input')?.value || '').trim();
@@ -1714,7 +1714,7 @@ async function projectUpload(file){
     const fd=new FormData();
     fd.append('file',file);
     fd.append('email',email);
-    fd.append('password',password);
+    if(password) fd.append('password',password);
     if(customName) {
         fd.append('name',customName);
     }
@@ -1725,7 +1725,7 @@ async function projectUpload(file){
         const r=await fetch('/api/upload-xlsx',{method:'POST',headers,body:fd});const res=await r.json();
         if(!r.ok)throw new Error(res.detail||'失敗');
         // 保存編輯密碼在 sessionStorage，進入編輯器時能一鍵免密碼解鎖
-        sessionStorage.setItem('project_password_'+res.session_id,password);
+        if(password) sessionStorage.setItem('project_password_'+res.session_id,password);
         location.href=`/editor/${res.session_id}`;
     }catch(e){toast(e.message,1);loading.style.display='none';area.style.display='block'}
 }
@@ -2123,8 +2123,9 @@ function updateFormulaCols(){
 // ===== Editor Event Binds (run only in editor mode to avoid cross-mode collisions) =====
 (function bindEditorEvents(){
     if(!isEditorMode) return;
-    document.getElementById('btn-save').addEventListener('click',async()=>{
-        if(!sessionId)return;
+    // Returns true when saved; publish reuses it to save pending edits first
+    async function saveSession(){
+        if(!sessionId)return false;
         try{
             const updatedName = (document.getElementById('editor-project-name')?.value || '').trim();
             const fundColEl = document.getElementById('editor-fund-col');
@@ -2141,9 +2142,11 @@ function updateFormulaCols(){
                     document.getElementById('app-title').textContent = updatedName.replace(/\.xlsx?$/i, '');
                 }
                 toast('已儲存');
-            } else throw new Error('失敗');
-        }catch(e){toast(e.message,1)}
-    });
+                return true;
+            } else throw new Error('儲存失敗');
+        }catch(e){toast(e.message,1);return false}
+    }
+    document.getElementById('btn-save').addEventListener('click',saveSession);
     document.getElementById('btn-export').addEventListener('click',async()=>{
         if(!sessionId)return;
         try{
@@ -2275,35 +2278,19 @@ function updateFormulaCols(){
     document.getElementById('app-title').addEventListener('click',()=>{if(isDirty&&!confirm('有未儲存變更，離開？'))return;location.href=getAdminToken()?'/':'/create'});
 
     // Publish
+    // One click: save pending edits, publish (idempotent), show + copy the link
     document.getElementById('btn-publish').addEventListener('click',async()=>{
         if(!sessionId){toast('請先上傳檔案',1);return}
-        document.getElementById('publish-step1').style.display='block';
-        document.getElementById('publish-step2').style.display='none';
-        document.getElementById('publish-title').textContent='發布表單';
-        document.getElementById('publish-dialog').classList.add('show');
         try{
-            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/publish`,{headers:getAuthHeaders()});
-            if(!r.ok)return;
+            if(isDirty&&!(await saveSession()))return;
+            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/publish`,{method:'POST',headers:getAuthHeaders()});
             const res=await r.json();
-            if(res.published!==false&&res.share_token){
-                document.getElementById('publish-step1').style.display='none';
-                document.getElementById('publish-step2').style.display='block';
-                document.getElementById('share-url-input').value=`${window.location.origin}/fill/${res.share_token}`;
-                document.getElementById('publish-stats').textContent=`已有 ${res.response_count||0} 筆回應`;
-            }
-        }catch(e){}
-    });
-
-    document.getElementById('btn-publish-generate').addEventListener('click',async()=>{
-        if(!sessionId)return;
-        try{
-            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/publish`,{method:'POST',headers:getAuthHeaders()});const res=await r.json();
             if(!r.ok)throw new Error(res.detail||'發布失敗');
-            document.getElementById('publish-step1').style.display='none';
-            document.getElementById('publish-step2').style.display='block';
-            document.getElementById('share-url-input').value=`${window.location.origin}${res.fill_url}`;
-            document.getElementById('publish-stats').textContent=`已有 ${res.response_count} 筆回應`;
-            toast('已發布');
+            const url=`${window.location.origin}/fill/${res.share_token}`;
+            document.getElementById('share-url-input').value=url;
+            document.getElementById('publish-stats').textContent=`已有 ${res.response_count||0} 筆回應`;
+            document.getElementById('publish-dialog').classList.add('show');
+            navigator.clipboard?.writeText(url).then(()=>toast('已發布，連結已複製'),()=>toast('已發布'));
         }catch(e){toast(e.message,1)}
     });
 
@@ -2462,8 +2449,17 @@ async function initFillMode(){
         original=JSON.parse(JSON.stringify(data));
         document.getElementById('file-name').textContent=res.name||'';
         buildFundDatalist();
+        const draft=localStorage.getItem(draftKey());
+        if(draft&&confirm('發現上次未送出的草稿，要載入嗎？\n（取消則捨棄草稿）')){
+            try{data=JSON.parse(draft);applyFillLocks();fillRecalc()}catch(e){clearDraft()}
+        }else clearDraft();
         renderFillTable();
         bindFillImportEvents();
+        document.getElementById('fill-filter').addEventListener('input',applyFillFilter);
+        document.getElementById('btn-fill-template').addEventListener('click',()=>{
+            const name=(res.name||'form').replace(/\.xlsx?$/i,'');
+            downloadXlsxFile(name,original,`${name}_空白範本.xlsx`);
+        });
         bindFillHistoryLoad();
         document.getElementById('fill-mode').style.display='block';
     }catch(e){
@@ -2528,16 +2524,11 @@ function bindFillHistoryLoad(){
     const loadLink=document.getElementById('link-fill-load-old');
     if(!loadLink)return;
     loadLink.addEventListener('click',async()=>{
-        const email=prompt('請輸入您的填表 Email：');
-        if(email===null)return;
-        if(!email.trim()){
-            toast('必須輸入 Email 才能載入紀錄',1);
-            return;
-        }
-        const password=prompt('請輸入您當初設定的填表密碼：');
-        if(password===null)return;
-        if(!password.trim()){
-            toast('必須輸入密碼才能載入紀錄',1);
+        const emailEl=document.getElementById('fill-email'),pwdEl=document.getElementById('fill-password');
+        const email=emailEl.value,password=pwdEl.value;
+        if(!email.trim()||!password.trim()){
+            toast('請在下方填入當初的 Email 與填表密碼，再點一次「載入」',1);
+            (email.trim()?pwdEl:emailEl).focus();
             return;
         }
         toast('正在載入歷史填寫資料⋯');
@@ -2571,6 +2562,21 @@ function buildFundDatalist(){
     dl.id='fund-names-list';
     fundNames.forEach(n=>{const o=document.createElement('option');o.value=n;dl.appendChild(o)});
     document.body.appendChild(dl);
+}
+
+// Draft autosave: table data only (never email/password), cleared on successful submit
+const draftKey=()=>'fill_draft_'+fillToken;
+function saveDraft(){
+    const j=JSON.stringify(data);
+    try{j===JSON.stringify(original)?clearDraft():localStorage.setItem(draftKey(),j)}catch(e){}
+}
+function clearDraft(){localStorage.removeItem(draftKey())}
+function applyFillFilter(){
+    const q=(document.getElementById('fill-filter')?.value||'').trim().toLowerCase();
+    document.querySelectorAll('#fill-table tbody tr').forEach(tr=>{
+        const text=[...tr.querySelectorAll('input')].map(i=>i.value).join(' ').toLowerCase();
+        tr.style.display=!q||text.includes(q)?'':'none';
+    });
 }
 
 function renderFillTable(){
@@ -2621,6 +2627,8 @@ function renderFillTable(){
     });
     document.getElementById('fill-submit-area').style.display='flex';
     document.getElementById('fill-success').style.display='none';
+    applyFillFilter();
+    saveDraft();
 }
 
 function onFillChange(e){
@@ -2629,6 +2637,7 @@ function onFillChange(e){
     data[r][c].value=inp.value;
     fillRecalc();
     refreshFillComputed();
+    saveDraft();
 }
 
 // ===== Fill-mode template locks =====
@@ -2688,6 +2697,7 @@ document.getElementById('btn-fill-submit').addEventListener('click',async()=>{
             const res=await r.json();
             throw new Error(res.detail||'送出失敗');
         }
+        clearDraft();
         document.getElementById('fill-submit-area').style.display='none';
         document.getElementById('fill-success').style.display='block';
         toast('已成功送出');
@@ -2711,6 +2721,7 @@ document.getElementById('btn-fill-submit').addEventListener('click',async()=>{
 
 document.getElementById('btn-fill-reset').addEventListener('click',()=>{
     data=JSON.parse(JSON.stringify(original));
+    clearDraft();
     renderFillTable();
     toast('已重填');
 });
@@ -2756,7 +2767,7 @@ document.getElementById('btn-reparse')?.addEventListener('click',async()=>{
         const res=await r.json();
         if(!r.ok)throw new Error(res.detail||'重新解析失敗');
         data=res.json||[];original=JSON.parse(JSON.stringify(data));
-        recalcAll();render();populateFundColSelect(0);
+        recalcAll();render();populateFundColSelect(res.fund_col||0);
         renderCaption('editor-caption',res.metadata?.caption);populateSourceControls(res.metadata||{});
         toast('已重新解析');
     }catch(e){toast(e.message,1)}

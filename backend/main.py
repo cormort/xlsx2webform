@@ -1034,6 +1034,23 @@ def _enforce_template_locks(tpl, data):
     return data
 
 
+def _detect_fund_col(rows) -> int:
+    """Guess which column holds the 基金名稱: header keyword first, else most registry hits, else 0."""
+    if not rows:
+        return 0
+    def val(cell):
+        return str(cell.get("value") or "").strip() if isinstance(cell, dict) else ""
+    header = [val(c) for c in rows[0]]
+    # ponytail: "單位" deliberately not a keyword — it usually means 計量單位, not 機關
+    for kw in ("基金", "機關"):
+        for i, h in enumerate(header):
+            if kw in h:
+                return i
+    width = max((len(r) for r in rows), default=0)
+    hits = [sum(1 for r in rows[1:] if c < len(r) and registry.match_fund(val(r[c]))) for c in range(width)]
+    return max(range(width), key=lambda c: (hits[c], -c)) if hits and max(hits) > 0 else 0
+
+
 def _row_filled(tpl, r, row, fund_col):
     """True when the respondent entered something in this row (not just the prefilled template)."""
     for c, cell in enumerate(row):
@@ -1348,7 +1365,9 @@ def _serve_frontend(head_script: str, head_style: str, *, strip_analytics: bool 
     html_text = frontend_path.read_text(encoding='utf-8')
     if strip_analytics:
         html_text = _GA_BLOCK_RE.sub("", html_text)
-    safe_script = head_script.replace("</", "<\\/")
+    # Escape "</" only inside the script body, so an injected value can't close the tag early
+    body = head_script.removeprefix("<script>").removesuffix("</script>")
+    safe_script = "<script>" + body.replace("</", "<\\/") + "</script>"
     html_text = html_text.replace("</head>", f"{safe_script}{head_style}</head>")
     return HTMLResponse(
         content=html_text,
@@ -1506,6 +1525,7 @@ async def upload_xlsx(
                 original_json=result['json'],
                 metadata=result['metadata'],
                 current_data=result['json'],
+                fund_col=_detect_fund_col(result['json']),
                 email=email,
                 password_hash=password_hash
             )
@@ -1759,12 +1779,10 @@ async def reparse_session(
         session.original_json = result['json']
         session.current_data = result['json']
         session.metadata = result['metadata']
-        col_count = result['metadata'].get('col_count', 0)
-        if session.fund_col and col_count and session.fund_col >= col_count:
-            session.fund_col = 0
+        session.fund_col = _detect_fund_col(result['json'])
         session.updated_at = datetime.now().isoformat()
         _save_session(session_id)
-    return {"success": True, "json": result['json'], "metadata": result['metadata']}
+    return {"success": True, "json": result['json'], "metadata": result['metadata'], "fund_col": session.fund_col}
 
 
 @app.delete("/api/sessions/{session_id}")

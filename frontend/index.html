@@ -55,8 +55,8 @@
                     <input type="email" id="project-email" placeholder="example@email.com" class="field-input" required>
                 </div>
                 <div class="mb-3">
-                    <label class="field-label">設定專案編輯密碼</label>
-                    <input type="password" id="project-password" placeholder="請輸入密碼（用於日後編輯）" class="field-input" required>
+                    <label class="field-label">協作密碼（選填）</label>
+                    <input type="password" id="project-password" placeholder="留空則僅您本人（登入帳號）可編輯" class="field-input">
                 </div>
                 <div class="mb-3">
                     <label class="field-label">專案名稱（選填，預設為 Excel 檔名）</label>
@@ -260,11 +260,11 @@
                 <div>
                     <h3 class="guide-h">專案編輯者（一般使用者）</h3>
                     <ul class="guide-list">
-                        <li><strong>建立專案</strong>：點擊「＋ 新增專案」，設定 Email 與編輯密碼後上傳 Excel。</li>
+                        <li><strong>建立專案</strong>：點擊「＋ 新增專案」上傳 Excel，系統會自動偵測基金欄位；需要與他人協作時再設定協作密碼（選填）。</li>
                         <li><strong>編輯表格</strong>：點選儲存格直接修改；支援 Tab 換欄、Enter 換列、Escape 取消編輯。</li>
                         <li><strong>還原操作</strong>：按「↩ 還原」或 Ctrl+Z / Cmd+Z 可復原上一步操作，最多支援 50 步還原。</li>
                         <li><strong>合併儲存格</strong>：點選起始儲存格後 Shift+點選結束儲存格，選取矩形範圍後點「合併」；點選已合併的儲存格可點「取消合併」。</li>
-                        <li><strong>批次編輯模式</strong>：點擊「☑ 編輯」進入批次模式，表格左側出現勾選欄。可全選或逐列勾選後批次刪除列，也可勾選表頭的欄位核取方塊後批次刪除欄。</li>
+                        <li><strong>批次編輯模式</strong>：點擊「⚙ 進階編輯 ▾」→「☑ 批次刪除」進入批次模式，表格左側出現勾選欄。可全選或逐列勾選後批次刪除列，也可勾選表頭的欄位核取方塊後批次刪除欄。</li>
                         <li><strong>新增列／欄</strong>：使用「＋ 列」新增一列資料，「＋ 欄」新增一欄。</li>
                         <li><strong>公式運算</strong>：在公式列輸入 <code>=B+C</code>（逐列運算）或 <code>=B2*1.05</code>（固定儲存格），點選「套用整欄」或「套用此格」。</li>
                         <li><strong>貼上 Excel 資料</strong>：直接按 Ctrl+V 從 Excel 複製貼上（支援多列多欄）。</li>
@@ -326,23 +326,26 @@
 
     <div class="toolbar">
         <button class="btn btn-success" id="btn-save">儲存</button>
-        <button class="btn btn-primary" id="btn-export">匯出 JSON</button>
-        <button class="btn btn-outline" id="btn-import">匯入</button>
-        <button class="btn btn-primary" id="btn-export-xlsx" style="background:var(--excel);border-color:var(--excel)">匯出 XLSX</button>
-        <div class="sep"></div>
         <button class="btn btn-outline" id="btn-undo" title="還原 (Ctrl+Z)">↩ 還原</button>
         <div class="sep"></div>
         <button class="btn btn-outline" id="btn-add-row">＋ 列</button>
         <button class="btn btn-outline" id="btn-add-col">＋ 欄</button>
-        <button class="btn btn-outline" id="btn-edit-mode" title="批次選取模式">☑ 編輯</button>
-        <div class="sep"></div>
         <button class="btn btn-outline" id="btn-merge" title="合併選取的儲存格" style="display:none">合併</button>
         <button class="btn btn-outline" id="btn-unmerge" title="取消合併" style="display:none">取消合併</button>
-        <div class="sep"></div>
-        <button class="btn btn-outline" id="btn-reset">重新載入欄位</button>
-        <button class="btn btn-outline-red" id="btn-clear">清除欄位名稱</button>
-        <div class="sep"></div>
-        <button class="btn btn-primary" id="btn-publish" style="margin-left:auto">發布表單</button>
+        <details class="adv-tools">
+            <summary class="btn btn-outline">⚙ 進階編輯 ▾</summary>
+            <div class="flex flex-wrap items-center gap-2">
+                <button class="btn btn-outline" id="btn-edit-mode" title="批次選取模式">☑ 批次刪除</button>
+                <div class="sep"></div>
+                <button class="btn btn-primary" id="btn-export">匯出 JSON</button>
+                <button class="btn btn-outline" id="btn-import">匯入 JSON</button>
+                <button class="btn btn-primary" id="btn-export-xlsx" style="background:var(--excel);border-color:var(--excel)">匯出 XLSX</button>
+                <div class="sep"></div>
+                <button class="btn btn-outline" id="btn-reset">重新載入欄位</button>
+                <button class="btn btn-outline-red" id="btn-clear">清除欄位名稱</button>
+            </div>
+        </details>
+        <button class="btn btn-primary" id="btn-publish" style="margin-left:auto">發布 / 複製連結</button>
         <button class="btn btn-outline" id="btn-new-upload">新檔案</button>
     </div>
 
@@ -387,6 +390,10 @@
 <!-- Fill mode -->
 <div id="fill-mode">
     <div id="fill-caption" class="table-caption"></div>
+    <div class="flex items-center gap-2 mb-2">
+        <input id="fill-filter" type="search" placeholder="🔍 輸入基金／機關名稱，只顯示相關列" class="field-inline" style="flex:1;max-width:360px">
+        <button class="btn btn-outline" id="btn-fill-template" style="margin-left:auto">下載空白 Excel 範本</button>
+    </div>
     <div class="table-wrap" style="margin-bottom:12px">
         <div class="scroll" id="fill-table-scroll">
             <div id="fill-table-container"><p style="padding:24px;color:#94a3b8;text-align:center">載入中⋯</p></div>
@@ -403,7 +410,7 @@
             <input id="fill-password" type="password" placeholder="設定填表密碼（修正用）" class="field-inline" style="flex:1;min-width:150px">
         </div>
         <div class="flex gap-2 items-center" style="margin-left:auto">
-            <button class="btn btn-outline" id="btn-fill-import-xlsx">匯入 Excel</button>
+            <button class="btn btn-outline" id="btn-fill-import-xlsx" title="上傳填好的空白範本">匯入 Excel</button>
             <span style="color:var(--border)">|</span>
             <button class="btn btn-outline" id="btn-fill-add-row">＋ 列</button>
             <button class="btn btn-outline-red" id="btn-fill-del-row">－ 列</button>
@@ -432,12 +439,8 @@
 <div class="modal-overlay" id="publish-dialog" role="dialog" aria-modal="true" aria-labelledby="publish-title">
     <div class="modal-box">
         <button class="close" id="close-publish" aria-label="關閉">&times;</button>
-        <h2 id="publish-title">發布表單</h2>
-        <div id="publish-step1">
-            <p style="font-size:var(--fs-base);color:var(--text-soft);margin-bottom:14px">點擊下方按鈕產生分享連結，填表人即可在連結中填寫資料。</p>
-            <button class="btn btn-primary" id="btn-publish-generate" style="padding:12px 28px;font-size:var(--fs-md)">產生連結並發布</button>
-        </div>
-        <div id="publish-step2" style="display:none">
+        <h2 id="publish-title">分享連結</h2>
+        <div id="publish-step2">
             <p style="font-size:var(--fs-base);color:var(--success);margin-bottom:8px;font-weight:700">已發布</p>
             <p style="font-size:var(--fs-base);color:var(--text-soft);margin-bottom:8px">分享此連結給填表人：</p>
             <div class="share-url">
