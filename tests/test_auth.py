@@ -1,6 +1,5 @@
 import sys
 import os
-from datetime import datetime
 import pytest
 from fastapi.testclient import TestClient
 
@@ -10,30 +9,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from backend import main
 
 @pytest.fixture(autouse=True)
-def setup_auth_env(monkeypatch, tmp_path):
-    # 關鍵技術重點 1: ADMIN_PASSWORD 是 backend.main 的模組層全域變數，用 monkeypatch 設定
+def setup_auth_env(monkeypatch):
+    # ADMIN_PASSWORD 是 backend.main 的模組層全域變數，用 monkeypatch 設定
     monkeypatch.setattr(main, 'ADMIN_PASSWORD', 'testpass123')
-    
-    # 關鍵技術重點 2: 將 DATA_DIR 導向 tmp_path，避免污染 data/ 目錄
-    monkeypatch.setattr(main, 'DATA_DIR', tmp_path)
-    
-    # 停用 Rate limiter 避免測試受到 429 限制
-    if hasattr(main.app.state, "limiter"):
-        main.app.state.limiter.enabled = False
-
-    # 關鍵技術重點 4: 每個測試開始前清空 store
-    main.users.clear()
-    main.admin_tokens.clear()
-    main.user_tokens.clear()
-    main.sessions.clear()
-    
-    yield
-    
-    # 每個測試結束後也清空 store
-    main.users.clear()
-    main.admin_tokens.clear()
-    main.user_tokens.clear()
-    main.sessions.clear()
+    # 儲存路徑隔離、rate limiter 停用與 store 清空由 conftest.py 的 _isolate_storage 負責
 
 
 def test_admin_login():

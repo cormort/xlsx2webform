@@ -6,13 +6,11 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import openpyxl
-import pytest
 from fastapi.testclient import TestClient
 import backend.main as main
 from backend.main import app, sessions
 from backend.xlsx_parser import process_xlsx, translate_formula
 
-main.ADMIN_PASSWORD = "testpw"
 c = TestClient(app)
 
 
@@ -43,18 +41,6 @@ def _template_bytes(fill_row=None):
         ws["B6"], ws["C6"], ws["E6"] = fill_row
     buf = io.BytesIO(); wb.save(buf)
     return buf.getvalue()
-
-
-@pytest.fixture(autouse=True)
-def _isolate(monkeypatch, tmp_path):
-    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(main, "PERSIST_FILES", {k: tmp_path / v.name for k, v in main.PERSIST_FILES.items()})
-    monkeypatch.setattr(main, "UPLOAD_DIR", tmp_path)
-    app.state.limiter.enabled = False
-    yield
-    for sid in list(sessions):
-        if sessions[sid].name.startswith("tpl"):
-            sessions.pop(sid); main.response_store.pop(sid, None)
 
 
 def test_translate_formula():

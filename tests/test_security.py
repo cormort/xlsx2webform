@@ -6,29 +6,11 @@ import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-import pytest
 from fastapi.testclient import TestClient
 import backend.main as main
 from backend.main import app, sessions, SessionData
 
-main.ADMIN_PASSWORD = "testpw"
 c = TestClient(app)
-
-
-@pytest.fixture(autouse=True)
-def _isolate(monkeypatch, tmp_path):
-    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(main, "PERSIST_FILES", {k: tmp_path / v.name for k, v in main.PERSIST_FILES.items()})
-    app.state.limiter.enabled = False
-    getattr(main, "_pwd_failures", {}).clear()
-    yield
-    for sid in [s for s in sessions if s.startswith("sec")]:
-        sessions.pop(sid, None)
-        main.response_store.pop(sid, None)
-    for tok in [t for t, sid in main.publish_store.items() if sid.startswith("sec")]:
-        main.published_forms.pop(main.publish_store.pop(tok), None)
-    for em in ("sec_a@x.com", "sec_b@x.com"):
-        main.users.pop(em, None)
 
 
 def _h(t):

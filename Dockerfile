@@ -1,20 +1,23 @@
 FROM python:3.12-slim
 
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    FORWARDED_ALLOW_IPS="127.0.0.1"
+
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
+RUN useradd --create-home --uid 1000 appuser
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=appuser:appuser . .
+RUN mkdir -p /app/data /app/uploads /app/templates \
+    && chown -R appuser:appuser /app/data /app/uploads /app/templates
+
+USER appuser
 
 EXPOSE 7860
 
-# Trust X-Forwarded-For from the platform proxy (HF Spaces / Railway) so rate limits
-# key on the real client IP. Only safe when the container is reachable solely via that proxy.
-ENV FORWARDED_ALLOW_IPS="*"
-
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "7860"]
+

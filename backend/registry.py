@@ -33,22 +33,11 @@ def _norm(s):
     return re.sub(r"\s+", "", str(s if s is not None else "")).strip()
 
 
-def load_registry():
-    """(Re)load the registry from disk and rebuild lookup indexes."""
-    global _registry, _alias_index, _prefix_index
+def _rebuild_indexes():
+    """Rebuild in-memory lookup indexes from the current _registry dict."""
+    global _alias_index, _prefix_index
     _alias_index = {}
     _prefix_index = {}
-    if not REGISTRY_PATH.exists():
-        logger.warning("fund_registry.json not found at %s", REGISTRY_PATH)
-        _registry = {"version": "", "domains": {}}
-        return _registry
-    try:
-        _registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.error("Failed to parse fund_registry.json: %s", e)
-        _registry = {"version": "", "domains": {}}
-        return _registry
-
     for dom, dd in _registry.get("domains", {}).items():
         sups = dd.get("supervisors", {})
         for f in dd.get("funds", []):
@@ -65,17 +54,40 @@ def load_registry():
                 nk = _norm(key)
                 if nk:
                     _alias_index.setdefault(nk, entry)
-            # fuzzy index on canonical name
+            # fuzzy index on canonical name (skip ambiguous collisions)
             nm = _norm(f.get("name", ""))
             if len(nm) >= 4:
-                _prefix_index.setdefault((nm[:4], len(nm)), entry)
+                pk = (nm[:4], len(nm))
+                if pk not in _prefix_index:
+                    _prefix_index[pk] = entry
+                elif _prefix_index[pk] is not None and _prefix_index[pk]["code"] != entry["code"]:
+                    _prefix_index[pk] = None
 
     logger.info("Loaded fund registry: %d names indexed across %d domain(s)",
                 len(_alias_index), len(_registry.get("domains", {})))
+
+
+def load_registry():
+    """(Re)load the registry from disk and rebuild lookup indexes."""
+    global _registry, _alias_index, _prefix_index
+    _alias_index = {}
+    _prefix_index = {}
+    if not REGISTRY_PATH.exists():
+        logger.warning("fund_registry.json not found at %s", REGISTRY_PATH)
+        _registry = {"version": "", "domains": {}}
+        return _registry
+    try:
+        _registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.error("Failed to parse fund_registry.json: %s", e)
+        _registry = {"version": "", "domains": {}}
+        return _registry
+
+    _rebuild_indexes()
     return _registry
 
 
-def match_fund(name):
+def match_fund(name, *, allow_fuzzy: bool = True):
     """Resolve a fund name to its canonical entry, or None if no match.
 
     Returns a dict: {domain, code, name, supervisor, supervisor_name, category}.
@@ -86,14 +98,14 @@ def match_fund(name):
     hit = _alias_index.get(nk)
     if hit:
         return hit
-    if len(nk) >= 4:
+    if allow_fuzzy and len(nk) >= 4:
         return _prefix_index.get((nk[:4], len(nk)))
     return None
 
 
 def get_registry():
-    """Return the raw registry dict (for the /api/registry endpoint)."""
-    return _registry
+    """Return a deep copy of the raw registry dict (for the /api/registry endpoint)."""
+    return json.loads(json.dumps(_registry))
 
 
 def list_supervisors():
@@ -109,15 +121,38 @@ def list_supervisors():
 def save_registry():
     """Persist the current in-memory registry to disk and rebuild indexes."""
     atomic_write_text(REGISTRY_PATH, json.dumps(_registry, ensure_ascii=False, indent=2), encoding="utf-8")
-    load_registry()
+    _rebuild_indexes()
 
 
 def upsert_supervisor(domain: str, code: str, name: str):
+    code = (code or "").strip()
+    name = (name or "").strip()
+    if not code or not name:
+        raise ValueError("主管機關代碼與名稱不可為空")
     dd = _registry.get("domains", {}).get(domain)
     if dd is None:
         raise KeyError(f"Unknown domain: {domain}")
-    dd.setdefault("supervisors", {})[code] = name
-    save_registry()
+    sups = dd.setdefault("supervisors", {})
+    prev = sups.get(code)
+    existed = code in sups
+    sups[code] = name
+    try:
+        save_registry()
+    except BaseException:
+        if existed:
+            sups[code] = prev
+        else:
+            sups.pop(code, None)
+        _rebuild_indexes()
+        raise
+
+
+def supervisor_referenced_by_funds(domain: str, code: str) -> list[str]:
+    """Return fund names within domain that still reference supervisor code."""
+    dd = _registry.get("domains", {}).get(domain)
+    if dd is None:
+        return []
+    return [f.get("name", "") for f in dd.get("funds", []) if f.get("supervisor") == code]
 
 
 def delete_supervisor(domain: str, code: str):
@@ -127,8 +162,13 @@ def delete_supervisor(domain: str, code: str):
     sups = dd.get("supervisors", {})
     if code not in sups:
         raise KeyError(f"Supervisor code {code} not found")
-    del sups[code]
-    save_registry()
+    prev = sups.pop(code)
+    try:
+        save_registry()
+    except BaseException:
+        sups[code] = prev
+        _rebuild_indexes()
+        raise
 
 
 # Load once at import.

@@ -11,10 +11,6 @@ from fastapi.testclient import TestClient
 import backend.main as main
 from backend.main import app, sessions, SessionData
 
-# Force an admin password regardless of import order / env (other test modules
-# may import backend.main before this one runs).
-main.ADMIN_PASSWORD = "testpw"
-
 c = TestClient(app)
 EM = "pytest_dgbas@x.com"
 
@@ -72,8 +68,8 @@ def test_dgbas_manages_users_and_views_audit_but_no_escalation():
         assert c.put(f"/api/admin/users/{EM}/role", json={"role": "dgbas"}, headers=_h(dtok)).status_code in (401, 403)
         # cannot delete another 主計總處
         c.delete(f"/api/admin/users/{em2}", headers=_h(atok))
-        c.post("/api/admin/users", json={"email": em2, "password": "pw"}, headers=_h(atok))
-        c.put(f"/api/admin/users/{em2}/role", json={"role": "dgbas"}, headers=_h(atok))
+        assert c.post("/api/admin/users", json={"email": em2, "password": "pw"}, headers=_h(atok)).status_code == 200
+        assert c.put(f"/api/admin/users/{em2}/role", json={"role": "dgbas"}, headers=_h(atok)).status_code == 200
         assert c.delete(f"/api/admin/users/{em2}", headers=_h(dtok)).status_code == 403
     finally:
         c.delete(f"/api/admin/users/{EM}", headers=_h(atok))

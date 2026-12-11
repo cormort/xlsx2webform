@@ -10,6 +10,8 @@ def atomic_write_text(path, text: str, encoding: str = "utf-8"):
     try:
         with os.fdopen(fd, "w", encoding=encoding) as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

@@ -14,22 +14,36 @@ let fillFundCol = 0;
 let fillTemplate = [];   // published template snapshot, for fill-mode locks
 let selectedCell = null;
 let editMode = false;
+let isProjectReadOnly = false;
 const checkedRows = new Set();
 const checkedCols = new Set();
-// ponytail: undo is full JSON snapshots, swap to diff-based if memory matters
+// undo is full JSON snapshots
 const undoStack = [];
 const MAX_UNDO = 50;
 let selectionStart = null; // {r,c} for merge selection
 let selectionEnd = null;
+let _toastTimer = null;
+
+function maxCols(rows){
+    if(!rows||!rows.length)return 1;
+    return rows.reduce((m,r)=>Math.max(m,r?r.length:0),1);
+}
 
 function pushUndo(){
     undoStack.push(JSON.parse(JSON.stringify(data)));
     if(undoStack.length>MAX_UNDO) undoStack.shift();
 }
 function undo(){
+    if(isProjectReadOnly)return;
     if(!undoStack.length){toast('沒有可還原的操作',1);return}
     data=undoStack.pop();
-    recalcAll();render();isDirty=true;
+    checkedRows.clear();checkedCols.clear();
+    selectionStart=null;selectionEnd=null;
+    const selAll=document.getElementById('batch-select-all-editor');
+    if(selAll)selAll.checked=false;
+    recalcAll();render();
+    populateFundColSelect(document.getElementById('editor-fund-col')?.value||0);
+    isDirty=true;
 }
 
 // ===== Admin Auth Helpers =====
@@ -49,20 +63,30 @@ function getAuthHeaders(customHeaders = {}){
 }
 // Safe JS string literal for inline handlers: onclick="fn(${jsArg(x)})" (JSON-quoted, then HTML-escaped)
 function jsArg(s){return escapeHtml(JSON.stringify(String(s??'')))}
-function escapeHtml(s){return String(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-function parseNum(v){const n=parseFloat(String(v).replace(/,/g,''));return isNaN(n)?null:n}
+function escapeHtml(s){return String(s??'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+function parseNum(v){
+    if(v===null||v===undefined)return null;
+    const s=String(v).trim().replace(/,/g,'');
+    if(!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s))return null;
+    const n=Number(s);
+    return Number.isFinite(n)?n:null;
+}
 function fmtNum(n){if(n===null||isNaN(n))return '';const p=n%1===0?0:2;return n.toLocaleString('en-US',{minimumFractionDigits:p,maximumFractionDigits:2})}
-function toast(msg,err){const el=document.getElementById('toast-msg');el.textContent=msg;const t=document.getElementById('toast');t.className='toast show'+(err?' err':'');setTimeout(()=>t.className='toast',2500)}
+function toast(msg,err){
+    const el=document.getElementById('toast-msg');el.textContent=msg;
+    const t=document.getElementById('toast');t.className='toast show'+(err?' err':'');
+    clearTimeout(_toastTimer);
+    _toastTimer=setTimeout(()=>t.className='toast',2500);
+}
 function alpha(c){let s='';let n=c;while(n>=0){s=String.fromCharCode(65+n%26)+s;n=Math.floor(n/26)-1}return s||'A'}
-function cellRef(r,c){return alpha(c)+r}
-function parseRef(s){const m=s.match(/^([A-Z]+)(\d+)$/i);if(!m)return null;const col=m[1].toUpperCase().split('').reduce((a,ch)=>a*26+ch.charCodeAt(0)-64,0)-1;const row=parseInt(m[2]);return{r:row,c:col}}
 
 async function downloadXlsxFile(name, payloadData, filename) {
     // Normalize data to ensure all cells are objects and have row and col properties
     const normalizedData = (payloadData || []).map((row, ri) => {
         if (!Array.isArray(row)) return [];
         return row.map((cell, ci) => {
-            const cObj = (cell && typeof cell === 'object') ? cell : { value: String(cell || '') };
+            const cObj = (cell && typeof cell === 'object') ? cell : { value: String(cell ?? '') };
+            if (cObj._skip) return { _skip: true, value: '' };
             return {
                 ...cObj,
                 row: cObj.row || (ri + 1),
@@ -87,58 +111,89 @@ async function downloadXlsxFile(name, payloadData, filename) {
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
+        return true;
     } catch(e) {
         toast(e.message, 1);
+        return false;
     }
 }
 
 function detectLevel(name){
-    if(!name)return 1;const n=String(name).trim();if(!n)return 1;
-    if(/^\s{4,}/.test(n))return 3;
-    if(/^\s{2}/.test(n)||/^[（(][一二三四五六七八九十]+[）)]/.test(n))return 2;
+    if(!name)return 1;
+    const raw=String(name);
+    const n=raw.trim();
+    if(!n)return 1;
+    if(/^\s{4,}/.test(raw))return 3;
+    if(/^\s{2}/.test(raw)||/^[（(][一二三四五六七八九十]+[）)]/.test(n))return 2;
     if(/^[一二三四五六七八九十]+[、.]/.test(n))return 1;
     if(/^\d+[.、]/.test(n)||/^[（(]\d+[）)]/.test(n))return 2;
     return 1;
 }
 
 function isNumericCol(colIdx){
+    if(colIdx===0)return false;
     let n=0,t=0;
-    for(let r=1;r<Math.min(data.length,15);r++){const v=data[r]?.[colIdx]?.value;if(v){t++;if(parseNum(v)!==null)n++}}
+    for(let r=1;r<Math.min(data.length,15);r++){
+        const v=data[r]?.[colIdx]?.value;
+        if(v!==null&&v!==undefined&&String(v).trim()!==''){t++;if(parseNum(v)!==null)n++}
+    }
     return t>0&&n/t>0.3;
 }
 
-function getNumerics(){const nc=[];if(!data.length)return nc;for(let c=0;c<Math.max(...data.map(r=>r.length));c++)if(isNumericCol(c))nc.push(c);return nc}
+function getNumerics(){const nc=[];if(!data.length)return nc;const cols=maxCols(data);for(let c=1;c<cols;c++)if(isNumericCol(c))nc.push(c);return nc}
 // Title / unit rows from above the Excel header (metadata.caption), first line emphasised
 function renderCaption(id,lines){
     const el=document.getElementById(id);if(!el)return;
     el.innerHTML=(lines||[]).map((t,i)=>`<div${i===0?' class="cap-title"':''}>${escapeHtml(t)}</div>`).join('');
 }
-function getHeaders(){if(!data.length)return[];return(data[0]||[]).map(c=>c?c.value||'':'')}
+function getHeaders(){if(!data.length)return[];return(data[0]||[]).map(c=>c?(c.value??''):'')}
 
 function recalcAutoSum(){
+    let changed=false;
     const nodes=[];
     for(let r=1;r<data.length;r++){const n=data[r]?.[0]?.value||'';nodes.push({idx:r,level:detectLevel(n),name:n,children:[],parent:null})}
     for(let i=0;i<nodes.length;i++){if(nodes[i].level<=1)continue;for(let j=i-1;j>=0;j--){if(nodes[j].level<nodes[i].level&&nodes[j].level>0){nodes[j].children.push(nodes[i]);nodes[i].parent=nodes[j];break}}}
     const nums=getNumerics();
     function process(node){
         node.children.forEach(process);
-        if(!node.children.length)return;
-        nums.forEach(ci=>{let s=0,h=false;node.children.forEach(ch=>{const v=parseNum(data[ch.idx]?.[ci]?.value);if(v!==null){s+=v;h=true}});if(h&&s!==0){const c=data[node.idx]?.[ci];if(c){c.value=String(s);c._autoSum=true;c._formula=''}}});
+        if(!node.children.length){
+            // Clear stale _autoSum flags on leaf rows
+            const row=data[node.idx];
+            if(row) row.forEach(c=>{if(c&&c._autoSum)c._autoSum=false});
+            return;
+        }
+        nums.forEach(ci=>{
+            let s=0,h=false;
+            node.children.forEach(ch=>{const v=parseNum(data[ch.idx]?.[ci]?.value);if(v!==null){s+=v;h=true}});
+            if(h){
+                const c=data[node.idx]?.[ci];
+                if(c){
+                    const nextVal=String(roundNum(s));
+                    if(c.value!==nextVal){c.value=nextVal;changed=true}
+                    c._autoSum=true;c._formula='';
+                }
+            }
+        });
     }
     nodes.filter(n=>!n.parent).forEach(process);
+    return changed;
 }
 
 // Safe arithmetic evaluator (no Function() — prevents XSS/code injection)
 function safeEval(expr) {
-    // Tokenize: numbers, operators, parentheses
+    // Tokenize: numbers (including scientific notation), operators, parentheses
     const tokens = [];
     let i = 0;
     while (i < expr.length) {
         if (/\s/.test(expr[i])) { i++; continue; }
         if (/[\d.]/.test(expr[i])) {
-            let num = '';
-            while (i < expr.length && /[\d.]/.test(expr[i])) num += expr[i++];
-            tokens.push({ type: 'num', value: parseFloat(num) });
+            const m = expr.slice(i).match(/^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/);
+            if (!m) return NaN;
+            // Disallow trailing extra decimal point like 1.2.3
+            const nextCh = expr[i + m[0].length];
+            if (nextCh === '.' || /[A-Za-z_]/.test(nextCh || '')) return NaN;
+            tokens.push({ type: 'num', value: Number(m[0]) });
+            i += m[0].length;
         } else if ('+-*/'.includes(expr[i])) {
             tokens.push({ type: 'op', value: expr[i++] });
         } else if (expr[i] === '(') {
@@ -149,6 +204,7 @@ function safeEval(expr) {
             return NaN; // disallow anything else
         }
     }
+    if (!tokens.length) return NaN;
     // Recursive descent parser
     let pos = 0;
     function peek() { return tokens[pos]; }
@@ -180,7 +236,8 @@ function safeEval(expr) {
         if (t.type === 'lparen') {
             consume();
             const val = parseExpr();
-            if (peek() && peek().type === 'rparen') consume();
+            if (!peek() || peek().type !== 'rparen') return NaN;
+            consume();
             return val;
         }
         return NaN;
@@ -194,27 +251,32 @@ function safeEval(expr) {
 function colLettersToIndex(letters){
     return letters.toUpperCase().split('').reduce((a,ch)=>a*26+(ch.charCodeAt(0)-64),0)-1;
 }
-// Kill floating-point noise (0.1+0.2 → 0.3) without harming legitimate decimals.
-function roundNum(n){return Math.round((n+(n>=0?Number.EPSILON:-Number.EPSILON))*1e10)/1e10}
+// Kill floating-point noise (0.1+0.2 → 0.3) without overflowing on large NT$ budget figures.
+function roundNum(n){
+    if(!Number.isFinite(n))return n;
+    if(Math.abs(n)<1e-12)return 0;
+    return Number(n.toPrecision(12));
+}
 
-// Resolve a formula body into a pure arithmetic expression for cell (curR,curC).
-// Supports absolute cell refs (A2, B10) AND per-row column refs (A, B).
+// Resolve a formula body into a pure arithmetic expression for cell (curR,curC) in a SINGLE pass.
+// Supports scientific numbers (1e-3), absolute cell refs (A2, B10), and per-row column refs (A, B).
 function resolveFormulaExpr(body,curR,curC){
-    // 1) Absolute cell refs: column letters immediately followed by a row number.
-    let expr=body.replace(/([A-Za-z]+)(\d+)/g,(m,letters,digits)=>{
-        const col=colLettersToIndex(letters),row=parseInt(digits,10);
-        if(row===curR&&col===curC)return '0';              // self-reference guard
-        const v=parseNum(data[row]?.[col]?.value);
-        return v===null?'0':String(v);
-    });
-    // 2) Remaining bare letters = per-row column refs (use the current row).
-    expr=expr.replace(/[A-Za-z]+/g,(m)=>{
-        const col=colLettersToIndex(m);
-        if(col===curC)return '0';                          // self-column guard
+    const cols=maxCols(data);
+    return body.replace(/(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|([A-Za-z]+)(\d+)?/g,(m,letters,digits)=>{
+        if(!letters)return m; // keep numeric literals (including scientific notation) intact
+        const col=colLettersToIndex(letters);
+        if(digits!==undefined){
+            const row=parseInt(digits,10);
+            if(row===curR&&col===curC)return '0';              // self-reference guard
+            const v=parseNum(data[row]?.[col]?.value);
+            return v===null?'0':String(v);
+        }
+        // Bare column letters: must refer to a real column in the table (rejects unknown identifiers like ABS/FOO)
+        if(col<0||col>=cols)return '§';
+        if(col===curC)return '0';                              // self-column guard
         const v=parseNum(data[curR]?.[col]?.value);
         return v===null?'0':String(v);
     });
-    return expr;
 }
 
 // Evaluate one cell's formula. Returns a finite number, or NaN if invalid/div-by-zero.
@@ -241,25 +303,27 @@ function applyFormula(colIdx,formula,onlyRow){
 
 // Re-evaluate every stored formula cell against current source values (live recalc).
 function recalcFormulas(){
+    let changed=false;
     for(let r=1;r<data.length;r++){
         const row=data[r];if(!row)continue;
         for(let c=0;c<row.length;c++){
             const cell=row[c];
             if(!cell||!cell._formula||cell._autoSum)continue;
             const res=evalFormula(r,c,cell._formula);
-            cell.value=(typeof res==='number'&&!isNaN(res))?String(res):'';
+            const nextVal=(typeof res==='number'&&!isNaN(res))?String(res):'';
+            if(cell.value!==nextVal){cell.value=nextVal;changed=true}
         }
     }
+    return changed;
 }
 
 // Full recompute: iterate formulas + hierarchy auto-sum to a fixed point.
 // The iteration cap (12) protects against circular references.
 function recalcAll(){
     for(let i=0;i<12;i++){
-        const snap=JSON.stringify(data.map(row=>row?row.map(c=>c?c.value:''):[]));
-        recalcFormulas();
-        recalcAutoSum();
-        if(JSON.stringify(data.map(row=>row?row.map(c=>c?c.value:''):[]))===snap)break;
+        const fChanged=recalcFormulas();
+        const aChanged=recalcAutoSum();
+        if(!fChanged&&!aChanged)break;
     }
 }
 
@@ -285,6 +349,11 @@ function authLogout(){
         setAdminToken('');
         sessionStorage.removeItem('auth_role');
         sessionStorage.removeItem('auth_email');
+        // Clear cached project passwords so the next user in this tab does not inherit access
+        for(let i=sessionStorage.length-1;i>=0;i--){
+            const k=sessionStorage.key(i);
+            if(k&&k.startsWith('project_password_'))sessionStorage.removeItem(k);
+        }
         location.reload();
     });
 }
@@ -424,7 +493,7 @@ function fillSupervisorSelect(sel, selectedVal) {
         h += `<optgroup label="${escapeHtml(label)}">`;
         arr.sort((a, b) => a.code.localeCompare(b.code)).forEach(s => {
             const v = `${s.domain}|${s.code}`;
-            h += `<option value="${v}"${v === selectedVal ? ' selected' : ''}>${s.code} ${escapeHtml(s.name)}</option>`;
+            h += `<option value="${escapeHtml(v)}"${v === selectedVal ? ' selected' : ''}>${escapeHtml(s.code)} ${escapeHtml(s.name)}</option>`;
         });
         h += '</optgroup>';
     });
@@ -451,7 +520,7 @@ async function loadUsers() {
         const dg = isReadOnly();   // current user is 主計總處
         _usersCache.forEach(u => {
             const roleTag = u.role === 'dgbas' ? ' <span class="badge-pill" style="background:#fef3c7;color:#92400e">主計總處</span>' : '';
-            const sup = (u.supervisor ? `${u.supervisor.code} ${escapeHtml(u.supervisor.name)}` : dash) + roleTag;
+            const sup = (u.supervisor ? `${escapeHtml(u.supervisor.code)} ${escapeHtml(u.supervisor.name)}` : dash) + roleTag;
             const agency = u.agency_name ? escapeHtml(u.agency_name) : dash;
             // Only admins can grant/revoke the 主計總處 role
             const roleBtn = (currentRole() === 'admin')
@@ -551,12 +620,12 @@ function renderTemplateList() {
                 <div class="flex items-center flex-wrap" style="gap:8px">
                     ${sup}${email}
                     <span style="color:var(--text-muted);font-size:11px">${t.row_count || 0} 列</span>
-                    <span style="color:var(--text-muted);font-size:11px">🕒 ${dt}</span>
+                    <span style="color:var(--text-muted);font-size:11px">🕒 ${escapeHtml(dt)}</span>
                 </div>
             </div>
             <div class="flex" style="gap:6px">
-                ${isReadOnly() ? '' : `<button class="btn btn-primary" onclick="createFromTemplate('${t.id}')">建立專案</button>
-                <button class="icon-btn danger" onclick="deleteTemplate('${t.id}')" title="刪除範本">&times;</button>`}
+                ${isReadOnly() ? '' : `<button class="btn btn-primary" onclick="createFromTemplate(${jsArg(t.id)})">建立專案</button>
+                <button class="icon-btn danger" onclick="deleteTemplate(${jsArg(t.id)})" title="刪除範本">&times;</button>`}
             </div>
         </div>`;
     }).join('');
@@ -565,9 +634,9 @@ function renderTemplateList() {
 async function saveAsTemplate(sessionId) {
     if (!confirm('將此專案存為範本？')) return;
     try {
-        const r = await fetch(`/api/templates/save-from-session/${sessionId}`, { method: 'POST', headers: getAuthHeaders() });
+        const r = await fetch(`/api/templates/save-from-session/${encodeURIComponent(sessionId)}`, { method: 'POST', headers: getAuthHeaders() });
         const res = await r.json();
-        if (res.success) {
+        if (r.ok && res.success) {
             toast('已儲存為範本：' + (res.name || ''));
         } else {
             toast('儲存失敗：' + (res.detail || ''), true);
@@ -581,11 +650,11 @@ window.saveAsTemplate = saveAsTemplate;
 async function createFromTemplate(templateId) {
     if (!confirm('從此範本建立新專案？')) return;
     try {
-        const r = await fetch(`/api/templates/${templateId}/load`, { method: 'POST', headers: getAuthHeaders() });
+        const r = await fetch(`/api/templates/${encodeURIComponent(templateId)}/load`, { method: 'POST', headers: getAuthHeaders() });
         const res = await r.json();
-        if (res.success) {
+        if (r.ok && res.success) {
             toast('已建立專案');
-            location.href = `/editor/${res.session_id}`;
+            location.href = `/editor/${encodeURIComponent(res.session_id)}`;
         } else {
             toast('建立失敗：' + (res.detail || ''), true);
         }
@@ -598,13 +667,13 @@ window.createFromTemplate = createFromTemplate;
 async function deleteTemplate(templateId) {
     if (!confirm('確定刪除此範本？')) return;
     try {
-        const r = await fetch(`/api/templates/${templateId}`, { method: 'DELETE', headers: getAuthHeaders() });
+        const r = await fetch(`/api/templates/${encodeURIComponent(templateId)}`, { method: 'DELETE', headers: getAuthHeaders() });
         const res = await r.json();
-        if (res.success) {
+        if (r.ok && res.success) {
             toast('已刪除範本');
             loadTemplates();
         } else {
-            toast('刪除失敗', true);
+            toast('刪除失敗：' + (res.detail || ''), true);
         }
     } catch(e) {
         toast('刪除失敗', true);
@@ -636,12 +705,12 @@ function renderConsolidate(res) {
     }
     let h = `<p class="resp-stats" style="margin-bottom:8px">共 ${res.total_rows} 筆資料列</p>`;
     res.groups.forEach(g => {
-        const supLabel = g.supervisor_code ? `${g.supervisor_code} ${escapeHtml(g.supervisor_name)}` : escapeHtml(g.supervisor_name);
+        const supLabel = g.supervisor_code ? `${escapeHtml(g.supervisor_code)} ${escapeHtml(g.supervisor_name)}` : escapeHtml(g.supervisor_name);
         h += `<div class="consol-sup"><div class="consol-sup-h">🏛️ ${supLabel}</div>`;
         g.agencies.forEach(a => {
             h += `<div class="consol-agency"><div class="consol-agency-h">🏢 ${escapeHtml(a.agency)}</div>`;
             a.funds.forEach(f => {
-                const fundLabel = f.fund_code ? `${f.fund_code} ${escapeHtml(f.fund_name)}` : escapeHtml(f.fund_name);
+                const fundLabel = f.fund_code ? `${escapeHtml(f.fund_code)} ${escapeHtml(f.fund_name)}` : escapeHtml(f.fund_name);
                 const warn = f.matched ? '' : ' <span title="未對應到官方基金編號" style="color:#d97706;font-size:11px">⚠ 未匹配</span>';
                 h += `<div class="consol-fund"><div class="consol-fund-h">${fundLabel} <span style="color:var(--text-muted);font-weight:400">(${f.rows.length} 筆)</span>${warn}</div>`;
                 const header = (f.rows[0] && f.rows[0].header) || [];
@@ -649,7 +718,8 @@ function renderConsolidate(res) {
                 header.forEach(hd => h += `<th>${escapeHtml(hd)}</th>`);
                 h += '</tr></thead><tbody>';
                 f.rows.forEach(row => {
-                    h += `<tr><td><strong>${escapeHtml(row.respondent || row.session_name || '')}</strong></td><td class="resp-row-label">${(row.submitted_at || '').replace('T', ' ').slice(0, 16)}</td>`;
+                    const dt = (row.submitted_at || '').replace('T', ' ').slice(0, 16);
+                    h += `<tr><td><strong>${escapeHtml(row.respondent || row.session_name || '')}</strong></td><td class="resp-row-label">${escapeHtml(dt)}</td>`;
                     row.values.forEach(v => h += `<td>${escapeHtml(v)}</td>`);
                     h += '</tr>';
                 });
@@ -661,15 +731,31 @@ function renderConsolidate(res) {
     });
     c.innerHTML = h;
 }
+function _csvSafe(x) {
+    const s = String(x == null ? '' : x);
+    const trimmed = s.replace(/^[ \t\r\n]+/, '');
+    if (/^[\t\r\n]/.test(s) || /^[=+\-@]/.test(trimmed)) return "'" + s;
+    return s;
+}
 function exportConsolCSV() {
     if (!_consolData || !_consolData.groups.length) { toast('無資料可匯出', 1); return; }
-    const out = [['主管機關碼', '主管機關', '機關名稱', '基金編號', '基金名稱', '是否匹配', '填表機關', '時間', '基金欄原值']];
+    let maxValCols = 0;
+    let sampleHeader = [];
     _consolData.groups.forEach(g => g.agencies.forEach(a => a.funds.forEach(f => f.rows.forEach(row => {
-        out.push([g.supervisor_code, g.supervisor_name, a.agency, f.fund_code, f.fund_name,
-                  f.matched ? '是' : '否', row.respondent, row.submitted_at, row.fund_raw]);
+        if ((row.values || []).length > maxValCols) {
+            maxValCols = row.values.length;
+            sampleHeader = row.header || [];
+        }
     }))));
-    const csv = out.map(r => r.map(x => `"${String(x == null ? '' : x).replace(/"/g, '""')}"`).join(',')).join('\r\n');
-    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+    const valHeaders = Array.from({ length: maxValCols }, (_, i) => sampleHeader[i] || `欄${i + 1}`);
+    const out = [['主管機關碼', '主管機關', '機關名稱', '基金編號', '基金名稱', '是否匹配', '填表機關', '時間', '基金欄原值', ...valHeaders]];
+    _consolData.groups.forEach(g => g.agencies.forEach(a => a.funds.forEach(f => f.rows.forEach(row => {
+        const vals = Array.from({ length: maxValCols }, (_, i) => (row.values && row.values[i] != null) ? row.values[i] : '');
+        out.push([g.supervisor_code, g.supervisor_name, a.agency, f.fund_code, f.fund_name,
+                  f.matched ? '是' : '否', row.respondent, row.submitted_at, row.fund_raw, ...vals]);
+    }))));
+    const csv = out.map(r => r.map(x => `"${_csvSafe(x).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = url; a.download = 'consolidation.csv';
     document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
@@ -741,13 +827,15 @@ let _supEditing = null; // {domain, code} when editing
 
 function _supEditMode(on, domain, code, name) {
     _supEditing = on ? { domain, code } : null;
+    const domEl = document.getElementById('sup-mgmt-domain');
     const codeEl = document.getElementById('sup-mgmt-code');
     const nameEl = document.getElementById('sup-mgmt-name');
     const btn = document.getElementById('btn-sup-add');
     const cancel = document.getElementById('btn-sup-cancel');
     const form = document.getElementById('sup-mgmt-form');
     if (on) {
-        document.getElementById('sup-mgmt-domain').value = domain;
+        domEl.value = domain;
+        domEl.disabled = true;
         codeEl.value = code;
         codeEl.readOnly = true;
         nameEl.value = name;
@@ -756,6 +844,7 @@ function _supEditMode(on, domain, code, name) {
         form.style.background = 'var(--warn-soft, #fef9c3)';
         nameEl.focus();
     } else {
+        domEl.disabled = false;
         codeEl.value = '';
         codeEl.readOnly = false;
         nameEl.value = '';
@@ -780,6 +869,7 @@ window.deleteSup = async function(domain, code) {
             method: 'DELETE', headers: getAuthHeaders()
         });
         if (!r.ok) throw new Error((await r.json()).detail || '刪除失敗');
+        _supervisors = null; // invalidate cached dropdown list
         toast('已刪除');
         loadSupervisorMgmt();
     } catch (e) { toast(e.message, 1); }
@@ -818,9 +908,9 @@ function renderFundMgmtList() {
             <div class="flex items-center" style="gap:8px;padding:4px 8px">
                 <span style="flex:1;font-size:13px;font-weight:600">${escapeHtml(name)}</span>
                 ${kids.length ? `<span style="font-size:11px;color:var(--text-muted)">${kids.length} 分基金</span>` : ''}
-                <button class="btn btn-outline" style="padding:2px 6px;font-size:11px;color:var(--text-soft)" onclick="moveFund('${dom}',${i},-1)" title="上移">▲</button>
-                <button class="btn btn-outline" style="padding:2px 6px;font-size:11px;color:var(--text-soft)" onclick="moveFund('${dom}',${i},1)" title="下移">▼</button>
-                <button class="ico-btn-sm danger" onclick="removeFund('${dom}',${i})">✕</button>
+                <button class="btn btn-outline" style="padding:2px 6px;font-size:11px;color:var(--text-soft)" onclick="moveFund(${jsArg(dom)},${i},-1)" title="上移">▲</button>
+                <button class="btn btn-outline" style="padding:2px 6px;font-size:11px;color:var(--text-soft)" onclick="moveFund(${jsArg(dom)},${i},1)" title="下移">▼</button>
+                <button class="ico-btn-sm danger" onclick="removeFund(${jsArg(dom)},${i})">✕</button>
             </div>
             <div style="padding:0 8px 6px 24px;display:flex;flex-direction:column;gap:2px">`;
         kids.forEach((child, ci) => {
@@ -902,8 +992,12 @@ window.moveFund = moveFund;
 function addSubFund(parentIdx) {
     if (!_fundMgmtData) return;
     const dom = document.getElementById('fund-mgmt-domain').value;
-    const entry = _fundMgmtData[dom].funds[parentIdx];
-    if (!entry || typeof entry !== 'object') return;
+    let entry = _fundMgmtData[dom].funds[parentIdx];
+    if (!entry) return;
+    if (typeof entry === 'string') {
+        entry = { name: entry, children: [] };
+        _fundMgmtData[dom].funds[parentIdx] = entry;
+    }
     const inp = document.getElementById('subfund-input-' + parentIdx);
     const name = inp ? inp.value.trim() : '';
     if (!name) { toast('請輸入分基金名稱', 1); return; }
@@ -1091,11 +1185,15 @@ window.setUserRole = setUserRole;
             const res = await r.json();
             if (!r.ok) throw new Error(res.detail || '建立失敗');
             if (isDgbas) {
-                await fetch(`/api/admin/users/${encodeURIComponent(email)}/role`, {
+                const rr = await fetch(`/api/admin/users/${encodeURIComponent(email)}/role`, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
                     body: JSON.stringify({ role: 'dgbas' })
                 });
+                if (!rr.ok) {
+                    const rerr = await rr.json().catch(() => ({}));
+                    throw new Error('使用者已建立，但授予主計總處權限失敗：' + (rerr.detail || rr.status));
+                }
             }
             toast('使用者建立成功');
             dialog.classList.remove('show');
@@ -1213,6 +1311,7 @@ function initProjectsPage(){
                 body: JSON.stringify({ domain, code, name })
             });
             if (!r.ok) throw new Error((await r.json()).detail || '儲存失敗');
+            _supervisors = null; // invalidate cached dropdown list
             toast('已儲存');
             _supEditMode(false);
             loadSupervisorMgmt();
@@ -1259,7 +1358,7 @@ function initProjectsPage(){
     }
 
     uploadArea.addEventListener('click',e=>{
-        if(e.target.tagName==='INPUT'||e.target.tagName==='LABEL'||e.target.disabled)return;
+        if(e.target.closest('#upload-fields')||e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'||e.target.tagName==='LABEL'||e.target.disabled)return;
         fileInput.click();
     });
     uploadArea.addEventListener('dragover',e=>{e.preventDefault();uploadArea.classList.add('drag-over')});
@@ -1371,6 +1470,14 @@ function renderProjects(){
         return;
     }
 
+    // Prune selections no longer visible or editable after filtering
+    const visibleEditableIds = new Set(
+        rows.filter(p => !(isReadOnly() || p.can_edit === false)).map(p => p.id)
+    );
+    for (const id of [...projSelected]) {
+        if (!visibleEditableIds.has(id)) projSelected.delete(id);
+    }
+
     let h='<div class="project-grid">';
     for(const p of rows){
         const ro=isReadOnly()||p.can_edit===false;   // 主計總處, or another user's project under the same 主管機關
@@ -1378,35 +1485,39 @@ function renderProjects(){
             ? `<span class="badge published">已發布 (${p.response_count||0})</span>`
             : '<span class="badge unpublished">未發布</span>';
         const viewRespBtn = p.published
-            ? `<button class="btn btn-success" onclick="location.href='/editor/${p.id}#responses'" style="font-size:var(--fs-sm)">彙整</button>`
+            ? `<button class="btn btn-success" onclick="location.href='/editor/'+encodeURIComponent(${jsArg(p.id)})+'#responses'" style="font-size:var(--fs-sm)">彙整</button>`
             : '';
         const copyBtn = p.published
-            ? `<button class="icon-btn" onclick="copyShareLink('${p.share_token}')" title="複製分享連結" style="font-size:var(--fs-sm)">&#128279;</button>`
+            ? `<button class="icon-btn" onclick="copyShareLink(${jsArg(p.share_token)})" title="複製分享連結" style="font-size:var(--fs-sm)">&#128279;</button>`
             : '';
         const updated = (p.updated_at||p.created_at||'').replace('T',' ').slice(0,16);
-        const checked = projSelected.has(p.id)?'checked':'';
-        h+=`<div class="project-card${checked?' selected':''}" data-id="${p.id}">
-            <div class="check"><input type="checkbox" class="proj-check" data-id="${p.id}" ${checked}></div>
+        const checked = (!ro && projSelected.has(p.id))?'checked':'';
+        const checkHtml = ro
+            ? '<div class="check"></div>'
+            : `<div class="check"><input type="checkbox" class="proj-check" data-id="${escapeHtml(p.id)}" ${checked}></div>`;
+        h+=`<div class="project-card${checked?' selected':''}" data-id="${escapeHtml(p.id)}">
+            ${checkHtml}
             <div class="info">
                 <div class="name">${escapeHtml(p.name)}</div>
                 <div class="meta">
                     <span>${p.row_count||0} 列 &times; ${p.col_count||0} 欄</span>
                     ${p.published?`<span class="resp">${p.response_count||0} 筆回應</span>`:''}
-                    <span class="updated">${updated}</span>
+                    <span class="updated">${escapeHtml(updated)}</span>
                     ${badge}
                 </div>
             </div>
             <div class="actions">
                 ${copyBtn}
                 ${viewRespBtn}
-                ${ro ? '' : `<button class="icon-btn" onclick="saveAsTemplate('${p.id}')" title="存為範本" style="font-size:var(--fs-sm)">T</button>`}
-                <button class="btn btn-primary" onclick="location.href='/editor/${p.id}'" style="font-size:var(--fs-sm)">${ro ? '檢視' : '編輯'}</button>
-                ${ro ? '' : `<button class="icon-btn danger" onclick="deleteProject('${p.id}')" title="刪除">&times;</button>`}
+                ${ro ? '' : `<button class="icon-btn" onclick="saveAsTemplate(${jsArg(p.id)})" title="存為範本" style="font-size:var(--fs-sm)">T</button>`}
+                <button class="btn btn-primary" onclick="location.href='/editor/'+encodeURIComponent(${jsArg(p.id)})" style="font-size:var(--fs-sm)">${ro ? '檢視' : '編輯'}</button>
+                ${ro ? '' : `<button class="icon-btn danger" onclick="deleteProject(${jsArg(p.id)})" title="刪除">&times;</button>`}
             </div>
         </div>`;
     }
     h+='</div>';
     list.innerHTML=h;
+    updateBatchBar();
 
     list.querySelectorAll('.proj-check').forEach(cb=>{
         cb.addEventListener('change',()=>{
@@ -1457,10 +1568,11 @@ async function toggleFundCoverage(){
         const r = await fetch('/api/fund-coverage',{headers:getAuthHeaders()});
         fundCoverageData = await r.json();
         if(!r.ok) throw new Error(fundCoverageData.detail||'載入失敗');
-        domSel.innerHTML='<option value="">-- 選擇基金類型 --</option>';
+        let opts = '<option value="">-- 選擇基金類型 --</option>';
         for(const [dom, dd] of Object.entries(fundCoverageData)){
-            domSel.innerHTML+=`<option value="${dom}">${escapeHtml(dd.label)}（${dd.covered}/${dd.total}）</option>`;
+            opts += `<option value="${escapeHtml(dom)}">${escapeHtml(dd.label)}（${dd.covered}/${dd.total}）</option>`;
         }
+        domSel.innerHTML = opts;
         domSel.style.display='';
         panel.style.display='none';
     }catch(e){toast(e.message,1)}
@@ -1656,22 +1768,31 @@ async function loadEditorSession(){
         fileName.textContent=res.name||'';
         document.getElementById('app-title').textContent=res.name?.replace(/\.xlsx?$/i,'')||'預算表單編輯系統';
         
+        isProjectReadOnly = (res.can_edit === false);
         const editorProjName = document.getElementById('editor-project-name');
         if (editorProjName) {
             editorProjName.value = res.name || '';
+            editorProjName.readOnly = isProjectReadOnly;
         }
+        const fundColSel = document.getElementById('editor-fund-col');
+        if (fundColSel) fundColSel.disabled = isProjectReadOnly;
         
         recalcAll();render();
         populateFundColSelect(res.fund_col || 0);
         renderCaption('editor-caption',res.metadata?.caption);
         populateSourceControls(res.metadata||{});
-        document.body.classList.toggle('project-readonly',res.can_edit===false);
+        document.body.classList.toggle('project-readonly',isProjectReadOnly);
         editor.style.display='block';
         if(window.location.hash==='#responses'){
-            const respTab=document.querySelector('.tab-bar .tab[data-tab="responses"]');
+            const respTab=document.querySelector('#editor > .tab-bar .tab[data-tab="responses"]');
             if(respTab)respTab.click();
         }
-    }catch(e){toast(e.message,1);editor.innerHTML=`<p style="padding:40px;color:#dc2626;text-align:center">${escapeHtml(e.message)}</p>`;editor.style.display='block'}
+    }catch(e){
+        toast(e.message,1);
+        const tc=document.getElementById('table-container');
+        if(tc) tc.innerHTML=`<p style="padding:40px;color:#dc2626;text-align:center">${escapeHtml(e.message)}</p>`;
+        editor.style.display='block';
+    }
 }
 
 function populateSourceControls(meta){
@@ -1691,7 +1812,7 @@ function populateFundColSelect(selected){
     const sel=document.getElementById('editor-fund-col');
     if(!sel)return;
     const hdrs=getHeaders();
-    const maxC=Math.max(...data.map(r=>r.length||0),1);
+    const maxC=maxCols(data);
     let h='';
     for(let c=0;c<maxC;c++){
         const label=hdrs[c]?`${alpha(c)}：${escapeHtml(hdrs[c])}`:`欄${alpha(c)}`;
@@ -1714,30 +1835,31 @@ function hasMergedCells(d){
 function render(){
     const tableContainer=document.getElementById('table-container');
     if(!data.length){tableContainer.innerHTML='';return}
-    const maxC=Math.max(...data.map(r=>r.length||0),1);const hdrs=getHeaders();const nums=getNumerics();
+    const maxC=maxCols(data);const hdrs=getHeaders();const numSet=new Set(getNumerics());
+    const roAttr=isProjectReadOnly?' readonly':'';
     let h='<table id="main-table"><thead><tr>';
-    if(editMode) h+='<th class="chk-col"></th>';
+    if(editMode&&!isProjectReadOnly) h+='<th class="chk-col"></th>';
     for(let c=0;c<maxC;c++){
-        const colChk=editMode?`<input type="checkbox" class="col-chk" data-col="${c}"${checkedCols.has(c)?' checked':''}> `:'';
-        h+=`<th>${colChk}<input type="text" id="hdr-${c}" name="hdr-${c}" data-row="0" data-col="${c}" value="${escapeHtml(hdrs[c]||'')}" placeholder="欄${alpha(c)}"></th>`;
+        const colChk=(editMode&&!isProjectReadOnly)?`<input type="checkbox" class="col-chk" data-col="${c}"${checkedCols.has(c)?' checked':''}> `:'';
+        h+=`<th>${colChk}<input type="text" id="hdr-${c}" name="hdr-${c}" data-row="0" data-col="${c}" value="${escapeHtml(hdrs[c]??'')}" placeholder="欄${alpha(c)}"${roAttr}></th>`;
     }
     h+='</tr></thead><tbody>';
     for(let r=1;r<data.length;r++){
         const row=data[r]||[];const name=row[0]?.value||'';const lv=detectLevel(name);
         h+=`<tr class="lv-${lv}">`;
-        if(editMode) h+=`<td class="chk-col"><input type="checkbox" class="row-chk" data-row="${r}"${checkedRows.has(r)?' checked':''}></td>`;
+        if(editMode&&!isProjectReadOnly) h+=`<td class="chk-col"><input type="checkbox" class="row-chk" data-row="${r}"${checkedRows.has(r)?' checked':''}></td>`;
         for(let c=0;c<Math.max(maxC,row.length);c++){
             const cell=row[c]||{value:'',_autoSum:false,_formula:''};
             if(cell._skip) continue;
-            const val=cell.value||'';
-            const isNum=nums.includes(c);const isAuto=cell._autoSum;const hasF=cell._formula&&!cell._autoSum;
+            const val=cell.value??'';
+            const isNum=numSet.has(c);const isAuto=cell._autoSum;const hasF=cell._formula&&!cell._autoSum;
             const cls=`${isNum?'num':'txt'}${isAuto?' auto-sum':''}${hasF?' formula-cell':''}`;
             const spanAttr=(cell.rowspan>1?` rowspan="${cell.rowspan}"`:'')+(cell.colspan>1?` colspan="${cell.colspan}"`:'');
             const selCls=isMergeSel(r,c)?'merge-sel':'';
             const isMerged=(cell.rowspan>1||cell.colspan>1);
             const tdCls=[hasF?'formula':'',selCls,isMerged?'merged-cell':''].filter(Boolean).join(' ');
             h+=`<td${tdCls?` class="${tdCls}"`:''}${spanAttr}>`;
-            h+=`<input type="text" class="${cls}" name="r${r}_c${c}" data-r="${r}" data-c="${c}" value="${escapeHtml(val)}" placeholder="${c===0?'名稱':(isNum?'0':'')}">`;
+            h+=`<input type="text" class="${cls}" name="r${r}_c${c}" data-r="${r}" data-c="${c}" value="${escapeHtml(val)}" placeholder="${c===0?'名稱':(isNum?'0':'')}"${roAttr}>`;
             h+='</td>';
         }
         h+='</tr>';
@@ -1745,6 +1867,23 @@ function render(){
     h+='</tbody></table>';
     const warn=hasMergedCells(data)?'<div class="merge-warn">⚠ 此表單含合併儲存格（黃底粗框處）。填寫者匯入 Excel 時，合併區域只會保留左上格的值、其餘格將為空白，請確認此版面適合作為填寫表單。</div>':'';
     tableContainer.innerHTML=warn+h;
+    // Header cell editing (persist data[0] changes)
+    document.querySelectorAll('#main-table thead input[data-row="0"]').forEach(inp=>{
+        inp.addEventListener('change',e=>{
+            if(isProjectReadOnly)return;
+            const col=parseInt(e.target.dataset.col,10);
+            const val=e.target.value.trim();
+            if(!data[0])data[0]=[];
+            while(data[0].length<=col)data[0].push({row:1,col:data[0].length+1,value:'',type:'str',bold:true});
+            if((data[0][col]?.value??'')!==val){
+                pushUndo();
+                data[0][col]={...(data[0][col]||{row:1,col:col+1,type:'str',bold:true}),value:val};
+                isDirty=true;
+                updateFormulaCols();
+                populateFundColSelect(document.getElementById('editor-fund-col')?.value||0);
+            }
+        });
+    });
     document.querySelectorAll('#main-table input[data-r]').forEach(inp=>{
         inp.addEventListener('change',onChange);inp.addEventListener('focus',onFocus);
         inp.addEventListener('blur',onBlur);inp.addEventListener('paste',onPaste);inp.addEventListener('keydown',onKeyDown);
@@ -1761,6 +1900,7 @@ function render(){
         chk.addEventListener('change',()=>{
             const c=parseInt(chk.dataset.col);
             chk.checked?checkedCols.add(c):checkedCols.delete(c);
+            updateBatchCount();
         });
     });
     updateFormulaCols();
@@ -1769,17 +1909,31 @@ function render(){
 
 function updateBatchCount(){
     const el=document.getElementById('batch-edit-count');
-    if(el) el.textContent=`已選 ${checkedRows.size} 列`;
+    if(!el)return;
+    const parts=[];
+    if(checkedRows.size) parts.push(`${checkedRows.size} 列`);
+    if(checkedCols.size) parts.push(`${checkedCols.size} 欄`);
+    el.textContent=parts.length?`已選 ${parts.join('、')}`:'已選 0 列';
+}
+
+function _refreshMergeSelClasses(){
+    document.querySelectorAll('#main-table tbody td').forEach(td=>{
+        const inp=td.querySelector('input[data-r]');
+        if(!inp)return;
+        td.classList.toggle('merge-sel',isMergeSel(parseInt(inp.dataset.r,10),parseInt(inp.dataset.c,10)));
+    });
 }
 
 function onCellMouseDown(e){
+    if(isProjectReadOnly)return;
+    const r=parseInt(e.target.dataset.r,10),c=parseInt(e.target.dataset.c,10);
     if(!e.shiftKey){
-        selectionStart={r:parseInt(e.target.dataset.r),c:parseInt(e.target.dataset.c)};
+        selectionStart={r,c};
         selectionEnd=null;
     } else if(selectionStart){
-        selectionEnd={r:parseInt(e.target.dataset.r),c:parseInt(e.target.dataset.c)};
-        render();
+        selectionEnd={r,c};
     }
+    _refreshMergeSelClasses();
     updateMergeButtons();
 }
 
@@ -1787,19 +1941,55 @@ function updateMergeButtons(){
     const mergeBtn=document.getElementById('btn-merge');
     const unmergeBtn=document.getElementById('btn-unmerge');
     if(!mergeBtn) return;
-    const hasSel=selectionStart&&selectionEnd&&(selectionStart.r!==selectionEnd.r||selectionStart.c!==selectionEnd.c);
+    const hasSel=!isProjectReadOnly&&selectionStart&&selectionEnd&&(selectionStart.r!==selectionEnd.r||selectionStart.c!==selectionEnd.c);
     mergeBtn.style.display=hasSel?'':'none';
     const cell=selectedCell&&data[selectedCell.r]?.[selectedCell.c];
-    unmergeBtn.style.display=(cell&&(cell.rowspan>1||cell.colspan>1))?'':'none';
+    unmergeBtn.style.display=(!isProjectReadOnly&&cell&&(cell.rowspan>1||cell.colspan>1))?'':'none';
+}
+
+function _unmergeIntersecting(rowSet, colSet){
+    for(let r=1;r<data.length;r++){
+        const row=data[r];if(!row)continue;
+        for(let c=0;c<row.length;c++){
+            const cell=row[c];
+            if(!cell||((cell.rowspan||1)<=1&&(cell.colspan||1)<=1))continue;
+            const rs=cell.rowspan||1,cs=cell.colspan||1;
+            let hit=false;
+            for(let rr=r;rr<r+rs&&!hit;rr++){
+                for(let cc=c;cc<c+cs&&!hit;cc++){
+                    if((rowSet&&rowSet.has(rr))||(colSet&&colSet.has(cc)))hit=true;
+                }
+            }
+            if(hit){
+                delete cell.rowspan;delete cell.colspan;
+                for(let rr=r;rr<r+rs;rr++){
+                    for(let cc=c;cc<c+cs;cc++){
+                        if(rr===r&&cc===c)continue;
+                        if(data[rr]?.[cc]){delete data[rr][cc]._skip;data[rr][cc].value='';}
+                    }
+                }
+            }
+        }
+    }
 }
 
 function doMerge(){
-    if(!selectionStart||!selectionEnd) return;
-    pushUndo();
+    if(isProjectReadOnly||!selectionStart||!selectionEnd) return;
     const r0=Math.min(selectionStart.r,selectionEnd.r),r1=Math.max(selectionStart.r,selectionEnd.r);
     const c0=Math.min(selectionStart.c,selectionEnd.c),c1=Math.max(selectionStart.c,selectionEnd.c);
     const topLeft=data[r0]?.[c0];
-    if(!topLeft) return;
+    if(!topLeft||topLeft._skip) return;
+    // Reject merges that overlap existing merged cells to avoid orphaned _skip cells
+    for(let r=r0;r<=r1;r++){
+        for(let c=c0;c<=c1;c++){
+            const cell=data[r]?.[c];
+            if(cell&&(cell._skip||(cell.rowspan||1)>1||(cell.colspan||1)>1)){
+                toast('選取範圍與既有合併儲存格重疊，請先取消原合併',1);
+                return;
+            }
+        }
+    }
+    pushUndo();
     topLeft.rowspan=(r1-r0+1);
     topLeft.colspan=(c1-c0+1);
     for(let r=r0;r<=r1;r++){
@@ -1814,7 +2004,7 @@ function doMerge(){
 }
 
 function doUnmerge(){
-    if(!selectedCell) return;
+    if(isProjectReadOnly||!selectedCell) return;
     const cell=data[selectedCell.r]?.[selectedCell.c];
     if(!cell||(!cell.rowspan&&!cell.colspan)) return;
     pushUndo();
@@ -1831,6 +2021,7 @@ function doUnmerge(){
 
 let _undoPushedForFocus=false;
 function onChange(e){
+    if(isProjectReadOnly)return;
     const inp=e.target;const r=parseInt(inp.dataset.r),c=parseInt(inp.dataset.c);
     const val=inp.value.trim();while(data.length<=r)data.push([]);if(!data[r])data[r]=[];
     if(!data[r][c])data[r][c]={row:r+1,col:c+1,value:'',type:'str'};
@@ -1850,16 +2041,16 @@ function onChange(e){
 function refreshComputed(skipR,skipC){
     recalcAll();
     const tbl=document.getElementById('main-table');if(!tbl)return;
-    const nums=getNumerics();
+    const numSet=new Set(getNumerics());
     tbl.querySelectorAll('input[data-r]').forEach(inp=>{
         const r=parseInt(inp.dataset.r),c=parseInt(inp.dataset.c);
         if((r===skipR&&c===skipC)||inp===document.activeElement)return;
         const cell=data[r]?.[c];if(!cell)return;
         const isAuto=!!cell._autoSum,hasF=!!cell._formula&&!cell._autoSum;
         if(!isAuto&&!hasF)return;                          // only update computed cells
-        inp.value=(c>0&&nums.includes(c))?fmtNum(parseNum(cell.value)):(cell.value||'');
-        inp.className=`${nums.includes(c)?'num':'txt'}${isAuto?' auto-sum':''}${hasF?' formula-cell':''}`;
-        const td=inp.closest('td');if(td)td.className=hasF?'formula':'';
+        inp.value=(c>0&&numSet.has(c))?fmtNum(parseNum(cell.value)):(cell.value??'');
+        inp.className=`${numSet.has(c)?'num':'txt'}${isAuto?' auto-sum':''}${hasF?' formula-cell':''}`;
+        const td=inp.closest('td');if(td)td.classList.toggle('formula',hasF);
     });
 }
 
@@ -1872,24 +2063,52 @@ function onFocus(e){
 }
 
 function onBlur(e){
-    const inp=e.target;const r=parseInt(inp.dataset.r),c=parseInt(inp.dataset.c);
+    const inp=e.target;const c=parseInt(inp.dataset.c);
     if(c>0){const n=parseNum(inp.value);if(n!==null)inp.value=fmtNum(n)}
 }
 
 function onKeyDown(e){
-    const inp=e.target;const r=parseInt(inp.dataset.r),c=parseInt(inp.dataset.c);
-    const tr=inp.closest('tr');const tbody=tr.parentElement;const rows=Array.from(tbody.querySelectorAll('tr'));const cells=Array.from(tr.querySelectorAll('td'));
-    const idx=rows.indexOf(tr);const ci=cells.indexOf(inp.closest('td'));
-    if(e.key==='Tab'){e.preventDefault();const dir=e.shiftKey?-1:1;const next=ci+dir;const td=next>=0&&next<cells.length?cells[next]:(dir>0?cells[0]:cells[cells.length-1]);const input=td?.querySelector('input');if(input)input.focus()}
-    if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();const nextTr=rows[idx+1];if(nextTr){const nextCells=nextTr.querySelectorAll('td');const td=nextCells[ci]||nextCells[0];const input=td?.querySelector('input');if(input)input.focus()}}
+    const inp=e.target;
+    const tr=inp.closest('tr');const tbody=tr.parentElement;
+    const rows=Array.from(tbody.querySelectorAll('tr'));
+    const rowInputs=Array.from(tr.querySelectorAll('input[data-r]'));
+    const idx=rows.indexOf(tr);const ci=rowInputs.indexOf(inp);
+    if(e.key==='Tab'){
+        e.preventDefault();const dir=e.shiftKey?-1:1;
+        const next=ci+dir;
+        const target=next>=0&&next<rowInputs.length?rowInputs[next]:(dir>0?rowInputs[0]:rowInputs[rowInputs.length-1]);
+        if(target)target.focus();
+    }
+    if(e.key==='Enter'&&!e.shiftKey){
+        e.preventDefault();const nextTr=rows[idx+1];
+        if(nextTr){
+            const c=inp.dataset.c;
+            const target=nextTr.querySelector(`input[data-c="${c}"]`)||nextTr.querySelectorAll('input[data-r]')[ci]||nextTr.querySelector('input[data-r]');
+            if(target)target.focus();
+        }
+    }
     if(e.key==='Escape'){inp.blur()}
 }
 
 function onPaste(e){
-    e.preventDefault();pushUndo();const inp=e.target;const r=parseInt(inp.dataset.r),c=parseInt(inp.dataset.c);
+    if(isProjectReadOnly){e.preventDefault();return}
+    e.preventDefault();
     const text=(e.clipboardData||window.clipboardData).getData('text');if(!text)return;
-    const rows=text.split(/\r?\n/).filter(r=>r.trim());if(!rows.length)return;const cells=rows.map(r=>r.split('\t'));
-    cells.forEach((rowData,ri)=>{const targetR=r+ri;while(data.length<=targetR)data.push([]);if(!data[targetR])data[targetR]=[];rowData.forEach((val,ci)=>{const targetC=c+ci;if(!data[targetR][targetC])data[targetR][targetC]={row:targetR+1,col:targetC+1,value:'',type:'str'};data[targetR][targetC].value=val.trim()})});
+    const rows=text.split(/\r?\n/).filter(r=>r.trim());if(!rows.length)return;
+    pushUndo();
+    const inp=e.target;const r=parseInt(inp.dataset.r),c=parseInt(inp.dataset.c);
+    const cells=rows.map(r=>r.split('\t'));
+    cells.forEach((rowData,ri)=>{
+        const targetR=r+ri;while(data.length<=targetR)data.push([]);if(!data[targetR])data[targetR]=[];
+        rowData.forEach((val,ci)=>{
+            const targetC=c+ci;
+            if(data[targetR][targetC]?._skip)return;
+            if(!data[targetR][targetC])data[targetR][targetC]={row:targetR+1,col:targetC+1,value:'',type:'str'};
+            data[targetR][targetC].value=val.trim();
+            if(data[targetR][targetC]._formula)data[targetR][targetC]._formula='';
+            if(data[targetR][targetC]._autoSum)data[targetR][targetC]._autoSum=false;
+        });
+    });
     isDirty=true;recalcAll();render();
     const newInput=document.querySelector(`input[data-r="${r}"][data-c="${c}"]`);if(newInput)newInput.focus();
     toast(`已貼上 ${cells.length} 列`);
@@ -1897,11 +2116,13 @@ function onPaste(e){
 
 function updateFormulaCols(){
     const sel=document.getElementById('formula-col');sel.innerHTML='<option value="">— 選擇欄位 —</option>';const hdrs=getHeaders();
-    for(let c=1;c<Math.max(...data.map(r=>r.length),2);c++){const opt=document.createElement('option');opt.value=c;opt.textContent=`${alpha(c)}：${hdrs[c]||'欄'+alpha(c)}`;sel.appendChild(opt)}
+    const cols=Math.max(maxCols(data),2);
+    for(let c=1;c<cols;c++){const opt=document.createElement('option');opt.value=c;opt.textContent=`${alpha(c)}：${hdrs[c]||'欄'+alpha(c)}`;sel.appendChild(opt)}
 }
 
-// ===== Editor Event Binds (run once) =====
+// ===== Editor Event Binds (run only in editor mode to avoid cross-mode collisions) =====
 (function bindEditorEvents(){
+    if(!isEditorMode) return;
     document.getElementById('btn-save').addEventListener('click',async()=>{
         if(!sessionId)return;
         try{
@@ -1923,7 +2144,24 @@ function updateFormulaCols(){
             } else throw new Error('失敗');
         }catch(e){toast(e.message,1)}
     });
-    document.getElementById('btn-export').addEventListener('click',()=>{if(!sessionId)return;window.open(`/api/sessions/${sessionId}/export/json`,'_blank')});
+    document.getElementById('btn-export').addEventListener('click',async()=>{
+        if(!sessionId)return;
+        try{
+            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/export/json`,{headers:getAuthHeaders()});
+            if(!r.ok){
+                const err=await r.json().catch(()=>({}));
+                throw new Error(err.detail||'匯出 JSON 失敗');
+            }
+            const blob=await r.blob();
+            const url=URL.createObjectURL(blob);
+            const a=document.createElement('a');
+            const name=(document.getElementById('file-name')?.textContent||'project').trim().replace(/\.xlsx?$/i,'');
+            a.href=url;a.download=`${name}_${sessionId}.json`;
+            document.body.appendChild(a);a.click();document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            toast('匯出 JSON 成功');
+        }catch(e){toast(e.message,1)}
+    });
     document.getElementById('btn-export-xlsx').addEventListener('click',async()=>{
         if(!sessionId)return;
         const name = (document.getElementById('file-name').textContent || 'project').trim();
@@ -1936,13 +2174,36 @@ function updateFormulaCols(){
             String(now.getSeconds()).padStart(2, '0');
         const filename = `${name.replace(/\.xlsx?$/i, '')}_${timeStr}.xlsx`;
         toast('正在匯出 XLSX 檔案⋯');
-        await downloadXlsxFile(name, data, filename);
-        toast('匯出 XLSX 成功');
+        const ok = await downloadXlsxFile(name, data, filename);
+        if (ok) toast('匯出 XLSX 成功');
     });
     document.getElementById('btn-import').addEventListener('click',()=>document.getElementById('json-import').click());
-    document.getElementById('json-import').addEventListener('change',async e=>{const file=e.target.files[0];if(!file||!sessionId)return;const fd=new FormData();fd.append('file',file);try{const r=await fetch(`/api/sessions/${sessionId}/import/json`,{method:'POST',headers:getAuthHeaders(),body:fd});if(r.ok){toast('匯入成功');const s=await fetch(`/api/sessions/${sessionId}`,{headers:getAuthHeaders()}).then(r=>r.json());data=s.current_data||s.json||[];original=JSON.parse(JSON.stringify(data));recalcAll();render()}}catch(e){toast(e.message,1)}});
-    document.getElementById('btn-add-row').addEventListener('click',()=>{pushUndo();const maxC=Math.max(...data.map(r=>r.length),2);const nr=[];for(let c=0;c<maxC;c++)nr.push({row:data.length+1,col:c+1,value:'',type:'str'});data.push(nr);recalcAll();render();isDirty=true;toast('新增一列')});
-    document.getElementById('btn-add-col').addEventListener('click',()=>{pushUndo();data.forEach(row=>{row.push({row:0,col:row.length+1,value:'',type:'str'})});recalcAll();render();isDirty=true;toast('新增一欄')});
+    document.getElementById('json-import').addEventListener('change',async e=>{
+        const file=e.target.files[0];if(!file||!sessionId)return;
+        const fd=new FormData();fd.append('file',file);
+        try{
+            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/import/json`,{method:'POST',headers:getAuthHeaders(),body:fd});
+            if(!r.ok){const err=await r.json().catch(()=>({}));throw new Error(err.detail||'匯入失敗')}
+            toast('匯入成功');
+            const sr=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`,{headers:getAuthHeaders()});
+            if(!sr.ok)throw new Error('重新載入失敗');
+            const s=await sr.json();
+            data=s.current_data||s.json||[];original=JSON.parse(JSON.stringify(data));recalcAll();render();
+        }catch(err){toast(err.message,1)}
+        finally{e.target.value=''}
+    });
+    document.getElementById('btn-add-row').addEventListener('click',()=>{if(isProjectReadOnly)return;pushUndo();const cols=Math.max(maxCols(data),2);const nr=[];for(let c=0;c<cols;c++)nr.push({row:data.length+1,col:c+1,value:'',type:'str'});data.push(nr);recalcAll();render();isDirty=true;toast('新增一列')});
+    document.getElementById('btn-add-col').addEventListener('click',()=>{
+        if(isProjectReadOnly)return;
+        pushUndo();
+        const cols=maxCols(data);
+        data.forEach((row,ri)=>{
+            while(row.length<cols) row.push({row:ri+1,col:row.length+1,value:'',type:'str'});
+            row.push({row:ri+1,col:cols+1,value:'',type:'str'});
+        });
+        recalcAll();render();populateFundColSelect(document.getElementById('editor-fund-col')?.value||0);
+        isDirty=true;toast('新增一欄');
+    });
     document.getElementById('btn-reset').addEventListener('click',()=>{if(!data.length)return;if(!confirm('重新載入原始欄位資料？'))return;pushUndo();data=JSON.parse(JSON.stringify(original));recalcAll();render();isDirty=false;toast('已重新載入')});
     document.getElementById('btn-clear').addEventListener('click',()=>{if(!data.length)return;if(!confirm('清除所有欄位名稱？保留結構與公式'))return;pushUndo();data.forEach(row=>row.forEach(c=>{if(c){c.value='';c._autoSum=undefined}}));recalcAll();render();isDirty=true;toast('已清除欄位名稱')});
     document.getElementById('btn-undo').addEventListener('click',undo);
@@ -1957,42 +2218,58 @@ function updateFormulaCols(){
     document.getElementById('batch-select-all-editor').addEventListener('change',e=>{
         checkedRows.clear();
         if(e.target.checked) for(let r=1;r<data.length;r++) checkedRows.add(r);
-        updateBatchCount();render();
+        document.querySelectorAll('#main-table .row-chk').forEach(cb=>{cb.checked=e.target.checked});
+        updateBatchCount();
     });
     document.getElementById('btn-batch-del-rows').addEventListener('click',()=>{
+        if(isProjectReadOnly)return;
         if(!checkedRows.size){toast('請先勾選要刪除的列',1);return}
         if(!confirm(`刪除 ${checkedRows.size} 列？`))return;
         pushUndo();
+        _unmergeIntersecting(checkedRows,null);
         const sorted=[...checkedRows].sort((a,b)=>b-a);
         sorted.forEach(r=>{if(r>0&&r<data.length) data.splice(r,1)});
-        checkedRows.clear();updateBatchCount();recalcAll();render();isDirty=true;toast('已刪除');
+        checkedRows.clear();
+        const selAll=document.getElementById('batch-select-all-editor');if(selAll)selAll.checked=false;
+        updateBatchCount();recalcAll();render();isDirty=true;toast('已刪除');
     });
     document.getElementById('btn-batch-del-cols').addEventListener('click',()=>{
+        if(isProjectReadOnly)return;
         if(!checkedCols.size){toast('請先勾選表頭的欄位核取方塊',1);return}
         if(!confirm(`刪除 ${checkedCols.size} 欄？`))return;
         pushUndo();
+        _unmergeIntersecting(null,checkedCols);
         const sorted=[...checkedCols].sort((a,b)=>b-a);
         data.forEach(row=>{sorted.forEach(c=>{if(c<row.length) row.splice(c,1)})});
-        checkedCols.clear();recalcAll();render();isDirty=true;toast('已刪除');
+        checkedCols.clear();updateBatchCount();recalcAll();render();
+        populateFundColSelect(0);
+        isDirty=true;toast('已刪除');
     });
     document.addEventListener('keydown',e=>{
-        if((e.ctrlKey||e.metaKey)&&e.key==='z'&&!e.shiftKey){e.preventDefault();undo()}
+        if(isProjectReadOnly)return;
+        if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'&&!e.shiftKey){
+            const ae=document.activeElement;
+            if(ae&&!ae.closest('#main-table')&&['INPUT','TEXTAREA'].includes(ae.tagName))return;
+            e.preventDefault();undo();
+        }
     });
     document.getElementById('btn-new-upload').addEventListener('click',()=>{if(isDirty&&!confirm('有未儲存變更，離開？'))return;location.href=getAdminToken()?'/':'/create'});
     document.getElementById('btn-apply-formula').addEventListener('click',()=>{
+        if(isProjectReadOnly)return;
         const col=parseInt(document.getElementById('formula-col').value);
         const formula=document.getElementById('formula-input').value.trim();
         if(isNaN(col)||!formula){toast('請選擇欄位並輸入公式',1);return}
         if(!formula.startsWith('=')){toast('公式需以 = 開頭，例如 =B+C',1);return}
-        pushUndo();applyFormula(col,formula);recalcAll();render();toast('公式已套用至整欄');
+        pushUndo();applyFormula(col,formula);recalcAll();render();isDirty=true;toast('公式已套用至整欄');
     });
     document.getElementById('btn-apply-cell').addEventListener('click',()=>{
+        if(isProjectReadOnly)return;
         const formula=document.getElementById('formula-input').value.trim();
         if(!selectedCell){toast('請先點選要套用的儲存格',1);return}
         if(selectedCell.c===0){toast('名稱欄不支援公式',1);return}
         if(!formula){toast('請輸入公式',1);return}
         if(!formula.startsWith('=')){toast('公式需以 = 開頭，例如 =B2*1.05',1);return}
-        pushUndo();applyFormula(selectedCell.c,formula,selectedCell.r);recalcAll();render();toast('公式已套用至此格');
+        pushUndo();applyFormula(selectedCell.c,formula,selectedCell.r);recalcAll();render();isDirty=true;toast('公式已套用至此格');
     });
     document.getElementById('formula-input').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('btn-apply-formula').click()});
     document.getElementById('app-title').addEventListener('click',()=>{if(isDirty&&!confirm('有未儲存變更，離開？'))return;location.href=getAdminToken()?'/':'/create'});
@@ -2005,13 +2282,14 @@ function updateFormulaCols(){
         document.getElementById('publish-title').textContent='發布表單';
         document.getElementById('publish-dialog').classList.add('show');
         try{
-            const r=await fetch(`/api/sessions/${sessionId}/publish`,{headers:getAuthHeaders()});
+            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/publish`,{headers:getAuthHeaders()});
+            if(!r.ok)return;
             const res=await r.json();
-            if(res.published!==false){
+            if(res.published!==false&&res.share_token){
                 document.getElementById('publish-step1').style.display='none';
                 document.getElementById('publish-step2').style.display='block';
                 document.getElementById('share-url-input').value=`${window.location.origin}/fill/${res.share_token}`;
-                document.getElementById('publish-stats').textContent=`已有 ${res.response_count} 筆回應`;
+                document.getElementById('publish-stats').textContent=`已有 ${res.response_count||0} 筆回應`;
             }
         }catch(e){}
     });
@@ -2019,7 +2297,7 @@ function updateFormulaCols(){
     document.getElementById('btn-publish-generate').addEventListener('click',async()=>{
         if(!sessionId)return;
         try{
-            const r=await fetch(`/api/sessions/${sessionId}/publish`,{method:'POST',headers:getAuthHeaders()});const res=await r.json();
+            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/publish`,{method:'POST',headers:getAuthHeaders()});const res=await r.json();
             if(!r.ok)throw new Error(res.detail||'發布失敗');
             document.getElementById('publish-step1').style.display='none';
             document.getElementById('publish-step2').style.display='block';
@@ -2037,13 +2315,18 @@ function updateFormulaCols(){
     });
     document.getElementById('btn-unpublish').addEventListener('click',async()=>{
         if(!sessionId)return;if(!confirm('取消發布後，現有分享連結將失效。確定？'))return;
-        try{const r=await fetch(`/api/sessions/${sessionId}/publish`,{method:'DELETE',headers:getAuthHeaders()});if(r.ok){document.getElementById('publish-dialog').classList.remove('show');loadProjects();toast('已取消發布')}}catch(e){toast(e.message,1)}
+        try{
+            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/publish`,{method:'DELETE',headers:getAuthHeaders()});
+            if(!r.ok){const err=await r.json().catch(()=>({}));throw new Error(err.detail||'取消發布失敗')}
+            document.getElementById('publish-dialog').classList.remove('show');
+            toast('已取消發布');
+        }catch(e){toast(e.message,1)}
     });
 
-    // Tab switching
-    document.querySelectorAll('.tab-bar .tab').forEach(tab=>{
+    // Tab switching (scoped to editor tabs only)
+    document.querySelectorAll('#editor > .tab-bar .tab').forEach(tab=>{
         tab.addEventListener('click',()=>{
-            document.querySelectorAll('.tab-bar .tab').forEach(t=>t.classList.remove('active'));
+            document.querySelectorAll('#editor > .tab-bar .tab').forEach(t=>t.classList.remove('active'));
             tab.classList.add('active');
             const show=tab.dataset.tab;
             document.getElementById('editor-tab').style.display=show==='edit'?'block':'none';
@@ -2057,18 +2340,20 @@ function updateFormulaCols(){
         if(!sessionId){document.getElementById('responses-container').innerHTML='<p style="padding:24px;color:#94a3b8;text-align:center">請先上傳檔案</p>';return}
         document.getElementById('responses-container').innerHTML='<p style="padding:24px;color:#94a3b8;text-align:center">載入中⋯</p>';
         try{
-            const r=await fetch(`/api/sessions/${sessionId}/responses?full=true`,{headers:getAuthHeaders()});const res=await r.json();
+            const r=await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/responses?full=true`,{headers:getAuthHeaders()});
+            const res=await r.json();
+            if(!r.ok)throw new Error(res.detail||'載入回應失敗');
             const container=document.getElementById('responses-container');
             document.getElementById('resp-stats').textContent=res.count?`共 ${res.count} 筆回應`:'尚無回應';
             if(!res.responses||!res.responses.length){
                 container.innerHTML='<p style="padding:48px;color:var(--text-muted);text-align:center">尚無回應<br><span style="font-size:var(--fs-sm)">發布表單後，填表人提交的資料會顯示在這裡</span></p>';
                 return;
             }
-            const headers=(data[0]||[]).map(c=>c.value||'');
+            const headers=(data[0]||[]).map(c=>c?(c.value??''):'');
             const fulls=res.responses;
-            const maxC=Math.max(...fulls.map(f=>{const d=f.data||[];return Math.max(...d.map(r=>r.length||0),1)}),1);
+            const maxC=fulls.reduce((m,f)=>Math.max(m,maxCols(f.data||[])),1);
             let h='<table class="resp-compare-table"><thead><tr><th style="min-width:30px">#</th><th>填表人</th><th>時間</th>';
-            for(let c=0;c<maxC;c++){h+=`<th>${escapeHtml(headers[c]||'')}</th>`}
+            for(let c=0;c<maxC;c++){h+=`<th>${escapeHtml(headers[c]??'')}</th>`}
             h+='<th></th></tr></thead><tbody>';
             fulls.forEach((full,idx)=>{
                 const resp=full;const rowData=resp.data||[];
@@ -2076,7 +2361,7 @@ function updateFormulaCols(){
                 if(!dataRows.length)return;
                 const rowSpan=dataRows.length;
                 const modifiedBadge=resp.modified
-                    ? `<span class="badge" style="background:#fef3c7;color:#d97706;margin-left:4px;font-size:10px;padding:1px 4px" title="修改時間：${resp.modified_at}">⚠️ 已修正</span>`
+                    ? `<span class="badge" style="background:#fef3c7;color:#d97706;margin-left:4px;font-size:10px;padding:1px 4px" title="修改時間：${escapeHtml(resp.modified_at||'')}">⚠️ 已修正</span>`
                     : '';
                 const emailLabel=resp.email
                     ? `<br><span style="font-size:11px;color:#94a3b8">${escapeHtml(resp.email)}</span>`
@@ -2086,14 +2371,14 @@ function updateFormulaCols(){
                     if(ri===0){
                         h+=`<td style="text-align:center;color:#94a3b8" rowspan="${rowSpan}">${idx+1}</td>`;
                         h+=`<td rowspan="${rowSpan}"><strong>${escapeHtml(resp.respondent||'匿名')}</strong>${modifiedBadge}${emailLabel}</td>`;
-                        h+=`<td class="resp-row-label" rowspan="${rowSpan}">${resp.submitted_at}</td>`;
+                        h+=`<td class="resp-row-label" rowspan="${rowSpan}">${escapeHtml(resp.submitted_at||'')}</td>`;
                     }
                     for(let c=0;c<maxC;c++){
                         const cell=row[c]||{};
-                        h+=`<td>${escapeHtml(cell.value||'')}</td>`;
+                        h+=`<td>${escapeHtml(cell.value??'')}</td>`;
                     }
                     if(ri===0){
-                        h+=`<td rowspan="${rowSpan}"><button class="resp-delete" data-resp-id="${resp.id}" title="刪除">✕</button></td>`;
+                        h+=`<td rowspan="${rowSpan}"><button class="resp-delete" data-resp-id="${escapeHtml(resp.id||'')}" title="刪除">✕</button></td>`;
                     }
                     h+=`</tr>`;
                 });
@@ -2268,6 +2553,8 @@ function bindFillHistoryLoad(){
             document.getElementById('fill-respondent').value=res.respondent||'';
             document.getElementById('fill-email').value=email.trim();
             document.getElementById('fill-password').value=password.trim();
+            applyFillLocks();
+            fillRecalc();
             renderFillTable();
             toast('已成功還原您之前的填表數據，您可以進行修改，隨後點擊「送出」即可重新儲存！');
         }catch(e){
@@ -2288,9 +2575,9 @@ function buildFundDatalist(){
 
 function renderFillTable(){
     if(!data.length){document.getElementById('fill-table-container').innerHTML='';return}
-    const maxC=Math.max(...data.map(r=>r.length||0),1);
+    const maxC=maxCols(data);
     const hdrs=getHeaders();
-    const nums=getNumerics();
+    const numSet=new Set(getNumerics());
 
     let h='<table id="fill-table"><thead><tr>';
     const hdrRow=data[0]||[];
@@ -2299,7 +2586,7 @@ function renderFillTable(){
         if(hc._skip) continue;
         const spanAttr=(hc.rowspan>1?` rowspan="${hc.rowspan}"`:'')+(hc.colspan>1?` colspan="${hc.colspan}"`:'');
         const hMerged=(hc.rowspan>1||hc.colspan>1)?' class="merged-cell"':'';
-        h+=`<th${hMerged}${spanAttr}>${escapeHtml(hdrs[c]||'')}</th>`;
+        h+=`<th${hMerged}${spanAttr}>${escapeHtml(hdrs[c]??'')}</th>`;
     }
     h+='</tr></thead><tbody>';
 
@@ -2309,8 +2596,8 @@ function renderFillTable(){
         for(let c=0;c<Math.max(maxC,row.length);c++){
             const cell=row[c]||{};
             if(cell._skip) continue;
-            const val=cell.value||'';
-            const isNum=nums.includes(c);const isAuto=cell._autoSum;
+            const val=cell.value??'';
+            const isNum=numSet.has(c);const isAuto=cell._autoSum;
             const spanAttr=(cell.rowspan>1?` rowspan="${cell.rowspan}"`:'')+(cell.colspan>1?` colspan="${cell.colspan}"`:'');
             const locked=cell._locked;
             const mCls=(cell.rowspan>1||cell.colspan>1)?' merged-cell':'';
@@ -2347,7 +2634,7 @@ function onFillChange(e){
 // ===== Fill-mode template locks =====
 // Respondents fill only empty template cells and rows they add; prefilled labels/values and
 // formula cells stay read-only (formulas recompute live). The server re-applies this on submit.
-function isTplLocked(t){return !!(t&&!t._skip&&(t._locked||t._formula||String(t.value||'').trim()))}
+function isTplLocked(t){return !!(t&&!t._skip&&(t._locked||t._formula||String(t.value??'').trim()))}
 function applyFillLocks(){
     for(let r=1;r<data.length;r++){
         const row=data[r]||(data[r]=[]);
@@ -2358,20 +2645,19 @@ function applyFillLocks(){
             if(t&&t._skip){row[c]={...t};continue}
             if(!row[c])row[c]={value:''};
             const cell=row[c];
-            if(isTplLocked(t)){cell._locked=true;cell._formula=t._formula||'';if(!t._formula)cell.value=t.value||''}
+            if(isTplLocked(t)){cell._locked=true;cell._formula=t._formula||'';if(!t._formula)cell.value=t.value??''}
             else{cell._locked=false;cell._formula=''}
         }
     }
 }
 // Formulas only (no hierarchy auto-sum): iterate to a fixed point for formula-on-formula chains
 function fillRecalc(){
-    const snap=()=>JSON.stringify(data.map(row=>row?row.map(c=>c?c.value:''):[]));
-    for(let i=0;i<12;i++){const before=snap();recalcFormulas();if(snap()===before)break}
+    for(let i=0;i<12;i++){if(!recalcFormulas())break}
 }
 function refreshFillComputed(){
     document.querySelectorAll('#fill-table input[disabled]').forEach(inp=>{
         const m=inp.name.match(/^r(\d+)_c(\d+)_auto$/);
-        if(m)inp.value=data[+m[1]]?.[+m[2]]?.value||'';
+        if(m)inp.value=data[+m[1]]?.[+m[2]]?.value??'';
     });
 }
 
@@ -2430,10 +2716,11 @@ document.getElementById('btn-fill-reset').addEventListener('click',()=>{
 });
 
 document.getElementById('btn-fill-add-row').addEventListener('click',()=>{
-    const maxC=Math.max(...data.map(r=>r.length),2);
+    const cols=Math.max(maxCols(data),2);
     const nr=[];
-    for(let c=0;c<maxC;c++)nr.push({value:''});
+    for(let c=0;c<cols;c++)nr.push({value:''});
     data.push(nr);
+    fillRecalc();
     renderFillTable();
     toast('新增一列');
 });

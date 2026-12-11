@@ -12,10 +12,11 @@ import glob
 import uuid
 import json
 import hmac
-import shutil
+import asyncio
 import secrets
 import hashlib
 import logging
+import threading
 import bcrypt
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -44,13 +45,13 @@ limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# CORS configuration — ALLOWED_ORIGINS must be set in production (no wildcard fallback)
+# CORS configuration — ALLOWED_ORIGINS must be set for cross-origin access (fail-closed: same-origin only)
 allowed_origins_raw = os.environ.get("ALLOWED_ORIGINS", "")
 if allowed_origins_raw:
     origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
 else:
-    origins = ["*"]
-    logging.warning("ALLOWED_ORIGINS not set — CORS allows all origins. Set this env var in production!")
+    origins = []
+    logging.warning("ALLOWED_ORIGINS not set — CORS disabled (same-origin only). Set ALLOWED_ORIGINS if cross-origin access is needed.")
 
 allow_credentials = True
 if "*" in origins:
@@ -60,8 +61,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=allow_credentials,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Admin-Token", "X-Project-Password"],
 )
 
 # Paths whose GETs are polled/static — skipped by the audit log to cut noise.
@@ -70,36 +71,58 @@ _AUDIT_SKIP_GET = {
     "/api/fund-names", "/api/supervisors",
 }
 
+_audit_lock = threading.Lock()
+_state_lock = asyncio.Lock()
+MAX_AUDIT_READ_BYTES = 4 * 1024 * 1024
+MAX_PASSWORD_BYTES = 72
+MAX_SUBMIT_ROWS = 10_000
+MAX_SUBMIT_COLS = 200
+MAX_SUBMIT_CELLS = 200_000
+MAX_EXPORT_ROWS = 10_000
+MAX_EXPORT_COLS = 200
+MAX_EXPORT_CELLS = 200_000
+
+# Pre-computed dummy bcrypt hash for timing-safe user login verification
+_DUMMY_BCRYPT_HASH = bcrypt.hashpw(b"dummy-timing-guard", bcrypt.gensalt()).decode("utf-8")
+
+
 # HTTP Security Headers + audit-log Middleware
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["X-XSS-Protection"] = "1; mode=block"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.googletagmanager.com; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: https://*.google-analytics.com https://*.googletagmanager.com; "
-        "connect-src 'self' https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; "
-        "frame-ancestors 'none';"
-    )
-
-    # Audit: record every API/fill action (skip polled & static GETs)
-    path = request.url.path
-    if (path.startswith("/api/") or path.startswith("/fill/")) and \
-       not (request.method == "GET" and path in _AUDIT_SKIP_GET):
-        try:
-            auth = get_current_auth_optional(request.headers.get("X-Admin-Token"))
-            client = request.client.host if request.client else ""
-            _audit(f"{request.method} {path}", auth["role"], auth.get("email"),
-                   client, detail=str(response.status_code))
-        except Exception as e:
-            logger.warning("audit failed: %s", e)
-
-    return response
+    # Capture actor BEFORE call_next so logout still records the real identity
+    auth_before = get_current_auth_optional(request.headers.get("X-Admin-Token"))
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-XSS-Protection"] = "1; mode=block"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' https://www.googletagmanager.com; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https://*.google-analytics.com https://*.googletagmanager.com; "
+            "connect-src 'self' https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; "
+            "frame-ancestors 'none';"
+        )
+        return response
+    finally:
+        # Audit: record every API/fill action (skip polled & static GETs)
+        path = request.url.path
+        if (path.startswith("/api/") or path.startswith("/fill/")) and \
+           not (request.method == "GET" and path in _AUDIT_SKIP_GET):
+            try:
+                role = getattr(request.state, "audit_role", None) or auth_before["role"]
+                email = getattr(request.state, "audit_email", None)
+                if email is None:
+                    email = auth_before.get("email")
+                detail = getattr(request.state, "audit_detail", None) or str(status_code)
+                client = request.client.host if request.client else ""
+                _audit(f"{request.method} {path}", role, email, client, detail=detail)
+            except Exception as e:
+                logger.warning("audit failed: %s", e)
 
 # Upload directory
 UPLOAD_DIR = Path(__file__).parent.parent / "uploads"
@@ -117,7 +140,7 @@ logger = logging.getLogger(__name__)
 
 
 def _audit(action: str, role: str, email, ip: str, detail: str = ""):
-    """Append one JSON line to the audit log. Never raises."""
+    """Append one JSON line to the audit log. Thread-safe, never raises."""
     rec = {
         "ts": datetime.now().isoformat(timespec="seconds"),
         "role": role,
@@ -127,21 +150,28 @@ def _audit(action: str, role: str, email, ip: str, detail: str = ""):
         "detail": detail,
     }
     try:
-        with AUDIT_LOG.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with _audit_lock:
+            with AUDIT_LOG.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:
         logger.warning("audit write failed: %s", e)
 
 
 def _read_audit(limit: int = 500, email: str = "", action: str = ""):
-    """Return the most recent audit records (newest first), optionally filtered."""
+    """Return the most recent audit records (newest first), reading at most MAX_AUDIT_READ_BYTES from EOF."""
     if not AUDIT_LOG.exists():
         return []
     email = (email or "").strip().lower()
     action = (action or "").strip().lower()
     out = []
     try:
-        lines = AUDIT_LOG.read_text(encoding="utf-8").splitlines()
+        size = AUDIT_LOG.stat().st_size
+        with AUDIT_LOG.open("rb") as f:
+            if size > MAX_AUDIT_READ_BYTES:
+                f.seek(size - MAX_AUDIT_READ_BYTES)
+                f.readline()  # discard partial leading line
+            raw = f.read().decode("utf-8", errors="replace")
+        lines = raw.splitlines()
     except Exception as e:
         logger.warning("audit read failed: %s", e)
         return []
@@ -174,46 +204,62 @@ users: dict[str, dict] = {}             # email → {password_hash, created_at}
 user_tokens: dict[str, dict] = {}        # token → {email, expiry: datetime}
 
 
+def _token_key(token: str) -> str:
+    """Hash a raw bearer token before storing in memory or on disk."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def _generate_admin_token() -> str:
-    """Generate a signed admin token with expiry."""
-    token_id = secrets.token_hex(24)
+    """Generate a random bearer admin token with expiry (stored hashed)."""
+    raw_token = secrets.token_hex(24)
     expiry = datetime.now() + timedelta(hours=ADMIN_TOKEN_EXPIRY_HOURS)
-    admin_tokens[token_id] = expiry
-    # Persist admin tokens
+    admin_tokens[_token_key(raw_token)] = expiry
     _save_admin_tokens()
-    return token_id
+    return raw_token
 
 
 def _validate_admin_token(token: str) -> bool:
     """Validate an admin token. Returns True if valid and not expired."""
-    if not token or token not in admin_tokens:
+    if not token:
         return False
-    expiry = admin_tokens[token]
+    tkey = _token_key(token)
+    if tkey not in admin_tokens:
+        return False
+    expiry = admin_tokens[tkey]
     if datetime.now() > expiry:
-        del admin_tokens[token]
+        del admin_tokens[tkey]
         _save_admin_tokens()
         return False
     return True
 
 
 def _save_admin_tokens():
-    """Persist valid admin tokens to disk."""
-    data = {k: v.isoformat() for k, v in admin_tokens.items() if datetime.now() < v}
+    """Prune expired admin tokens in memory and persist hashed tokens to disk."""
+    now = datetime.now()
+    for k in [k for k, v in admin_tokens.items() if now >= v]:
+        del admin_tokens[k]
+    data = {k: v.isoformat() for k, v in admin_tokens.items()}
     atomic_write_text(DATA_DIR / "admin_tokens.json",
         json.dumps(data, ensure_ascii=False), encoding='utf-8')
 
 
 def _load_admin_tokens():
-    """Load admin tokens from disk."""
+    """Load admin tokens from disk (transparently upgrading legacy 48-char plaintext tokens)."""
     path = DATA_DIR / "admin_tokens.json"
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
             now = datetime.now()
+            upgraded = False
             for token_id, expiry_str in data.items():
                 expiry = datetime.fromisoformat(expiry_str)
                 if now < expiry:
-                    admin_tokens[token_id] = expiry
+                    key = token_id if len(token_id) == 64 else _token_key(token_id)
+                    if key != token_id:
+                        upgraded = True
+                    admin_tokens[key] = expiry
+            if upgraded:
+                _save_admin_tokens()
         except Exception as e:
             logger.warning("Failed to load admin tokens: %s", e)
 
@@ -236,47 +282,70 @@ def _load_users():
 
 
 def _save_user_tokens():
-    """Persist user tokens to disk."""
+    """Prune expired user tokens in memory and persist hashed tokens to disk."""
+    now = datetime.now()
+    for k in [k for k, v in user_tokens.items() if now >= v["expiry"]]:
+        del user_tokens[k]
     data = {
         k: {"email": v["email"], "expiry": v["expiry"].isoformat()}
         for k, v in user_tokens.items()
-        if datetime.now() < v["expiry"]
     }
     atomic_write_text(DATA_DIR / "user_tokens.json",
         json.dumps(data, ensure_ascii=False), encoding='utf-8')
 
 
 def _load_user_tokens():
-    """Load user tokens from disk."""
+    """Load user tokens from disk (transparently upgrading legacy plaintext tokens)."""
     path = DATA_DIR / "user_tokens.json"
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
             now = datetime.now()
+            upgraded = False
             for token_id, val in data.items():
                 expiry = datetime.fromisoformat(val["expiry"])
                 if now < expiry:
-                    user_tokens[token_id] = {"email": val["email"], "expiry": expiry}
+                    key = token_id if len(token_id) == 64 else _token_key(token_id)
+                    if key != token_id:
+                        upgraded = True
+                    user_tokens[key] = {"email": val["email"], "expiry": expiry}
+            if upgraded:
+                _save_user_tokens()
         except Exception as e:
             logger.warning("Failed to load user tokens: %s", e)
 
 
+def _revoke_user_tokens(email: str, keep_token: Optional[str] = None):
+    """Revoke all active tokens for email (optionally preserving keep_token)."""
+    keep_key = _token_key(keep_token) if keep_token else None
+    tokens_to_del = [
+        k for k, val in user_tokens.items()
+        if val["email"] == email and k != keep_key
+    ]
+    for k in tokens_to_del:
+        del user_tokens[k]
+    if tokens_to_del:
+        _save_user_tokens()
+
+
 def get_current_auth_optional(x_admin_token: Optional[str] = None) -> dict:
     """Helper: returns current role and email without raising exception."""
-    if not ADMIN_PASSWORD:
-        return {"role": "admin", "email": None}
-    
     if x_admin_token:
         if _validate_admin_token(x_admin_token):
             return {"role": "admin", "email": None}
-        if x_admin_token in user_tokens:
-            val = user_tokens[x_admin_token]
+        tkey = _token_key(x_admin_token)
+        if tkey in user_tokens:
+            val = user_tokens[tkey]
             if datetime.now() < val["expiry"]:
                 email = val["email"]
+                if email not in users:
+                    del user_tokens[tkey]
+                    _save_user_tokens()
+                    return {"role": "guest", "email": None}
                 role = "dgbas" if users.get(email, {}).get("role") == "dgbas" else "user"
                 return {"role": role, "email": email}
             else:
-                del user_tokens[x_admin_token]
+                del user_tokens[tkey]
                 _save_user_tokens()
     return {"role": "guest", "email": None}
 
@@ -299,9 +368,6 @@ def check_admin(
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")
 ):
     """Dependency: require valid admin token. Raises 401 if invalid."""
-    if not ADMIN_PASSWORD:
-        # No admin password configured → skip auth (local dev mode)
-        return True
     if not _validate_admin_token(x_admin_token or ""):
         raise HTTPException(
             status_code=401,
@@ -316,6 +382,12 @@ def check_admin_or_dgbas(
 ) -> dict:
     """Dependency: require admin or 主計總處 (dgbas). Returns the auth dict."""
     auth = get_current_auth_optional(x_admin_token)
+    if auth["role"] == "guest":
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"X-Needs-Admin": "true"}
+        )
     if auth["role"] not in ("admin", "dgbas"):
         raise HTTPException(
             status_code=403,
@@ -388,10 +460,19 @@ class SessionData(BaseModel):
     email: Optional[str] = ""
     password_hash: Optional[str] = ""
     fund_col: Optional[int] = 0          # which column holds the 基金名稱 (for 彙整)
+    published_at: Optional[str] = None
+
+
+def _validate_password_bytes(pwd: str):
+    """bcrypt 5.0 rejects passwords longer than 72 UTF-8 bytes; fail cleanly with 400."""
+    if len(pwd.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise HTTPException(status_code=400, detail="密碼長度不可超過 72 位元組（約 24 個中文字）")
 
 
 def _hash_password(pwd: str) -> str:
     """Hash a password with Bcrypt. Returns salted hash string."""
+    if len(pwd.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise ValueError("Password exceeds 72 UTF-8 bytes")
     salt = bcrypt.gensalt()
     return bcrypt.hashpw(pwd.encode('utf-8'), salt).decode('utf-8')
 
@@ -401,6 +482,8 @@ def _verify_password(pwd: str, hashed: str) -> bool:
     if not pwd or not hashed:
         return False
     if hashed.startswith("$2b$") or hashed.startswith("$2a$"):
+        if len(pwd.encode('utf-8')) > MAX_PASSWORD_BYTES:
+            return False
         try:
             return bcrypt.checkpw(pwd.encode('utf-8'), hashed.encode('utf-8'))
         except Exception:
@@ -409,6 +492,14 @@ def _verify_password(pwd: str, hashed: str) -> bool:
         # Fallback to legacy SHA-256 hash comparison
         legacy_hash = hashlib.sha256(pwd.encode('utf-8')).hexdigest()
         return hmac.compare_digest(legacy_hash, hashed)
+
+
+def _is_owner(auth: dict, session: SessionData) -> bool:
+    return (
+        auth.get("role") == "user"
+        and bool(session.email)
+        and session.email.strip().lower() == (auth.get("email") or "").strip().lower()
+    )
 
 
 def check_session_auth(
@@ -433,7 +524,7 @@ def check_session_auth(
         return session
 
     # Owner always has access
-    if auth["role"] == "user" and session.email and session.email == auth["email"]:
+    if _is_owner(auth, session):
         return session
     # Same 主管機關: read-only (a correct project password below still allows editing)
     if not write and _same_supervisor(auth, session):
@@ -457,28 +548,31 @@ def check_session_auth(
     return session
 
 
-# Per-project failed-password tracking (all project endpoints, not just the rate-limited GET).
-# ponytail: in-memory, per-process; resets on restart — fine for a single uvicorn worker.
+# Per-project / per-key failed-password tracking.
+# Note: in-memory, per-process; resets on restart — fine for a single uvicorn worker.
 PWD_MAX_FAILURES = 10
 PWD_LOCKOUT_SECONDS = 15 * 60
-_pwd_failures: dict[str, list] = {}   # session_id → [failure datetimes]
+_pwd_failures: dict[str, list] = {}   # key → [failure datetimes]
 
 
-def _check_pwd_lockout(session_id: str):
+def _check_pwd_lockout(key: str):
     cutoff = datetime.now() - timedelta(seconds=PWD_LOCKOUT_SECONDS)
-    recent = [t for t in _pwd_failures.get(session_id, []) if t > cutoff]
-    _pwd_failures[session_id] = recent
+    recent = [t for t in _pwd_failures.get(key, []) if t > cutoff]
+    if recent:
+        _pwd_failures[key] = recent
+    else:
+        _pwd_failures.pop(key, None)
     if len(recent) >= PWD_MAX_FAILURES:
         raise HTTPException(status_code=429, detail="密碼錯誤次數過多，請稍後再試")
 
 
-def _record_pwd_failure(session_id: str):
-    _pwd_failures.setdefault(session_id, []).append(datetime.now())
+def _record_pwd_failure(key: str):
+    _pwd_failures.setdefault(key, []).append(datetime.now())
 
 
 class SaveRequest(BaseModel):
     """Request to save edited data."""
-    data: list
+    data: list[list[dict]]
     name: Optional[str] = None
     fund_col: Optional[int] = None
 
@@ -486,7 +580,7 @@ class SaveRequest(BaseModel):
 class TemplateData(BaseModel):
     """Template data for creating a new budget from existing data."""
     name: str
-    data: list
+    data: list[list[dict]]
     metadata: Optional[dict] = None
     supervisor_name: Optional[str] = ""
     creator_email: Optional[str] = ""
@@ -499,8 +593,12 @@ PERSIST_FILES = {
     "response_store": DATA_DIR / "response_store.json",
     "sessions_index": DATA_DIR / "sessions_index.json",
 }
+_sessions_loaded_ok = True
+
 
 def _load_persist():
+    global _sessions_loaded_ok
+    _sessions_loaded_ok = True
     for key, path in PERSIST_FILES.items():
         if path.exists():
             try:
@@ -520,8 +618,11 @@ def _load_persist():
                                 sessions[sid] = SessionData(**sd)
                             except Exception as e:
                                 logger.warning("Failed to load session %s: %s", sid, e)
+                                _sessions_loaded_ok = False
             except Exception as e:
                 logger.warning("Failed to load persist file %s: %s", path, e)
+                if key == "sessions_index":
+                    _sessions_loaded_ok = False
 
 def _save_persist(key):
     d = {"publish_store": publish_store, "published_forms": published_forms,
@@ -538,6 +639,10 @@ def _save_session(sid):
 
 def _cleanup_orphan_uploads():
     """Remove leftover temp files and uploads whose session no longer exists."""
+    # Never delete session uploads if sessions_index failed to load
+    can_clean_sessions = _sessions_loaded_ok and not (
+        not sessions and any(DATA_DIR.glob("session_*.json"))
+    )
     for f in UPLOAD_DIR.glob("*"):
         if f.name == ".gitkeep" or not f.is_file():
             continue
@@ -545,9 +650,21 @@ def _cleanup_orphan_uploads():
         if f.name.startswith("temp_"):
             f.unlink(missing_ok=True)
             continue
+        if not can_clean_sessions:
+            continue
         session_prefix = f.name.split("_", 1)[0]
         if session_prefix not in sessions:
             f.unlink(missing_ok=True)
+
+
+def _new_id(existing=None) -> str:
+    """Generate a collision-free 8-char hex ID."""
+    existing = existing or ()
+    for _ in range(32):
+        cid = str(uuid.uuid4())[:8]
+        if cid not in existing:
+            return cid
+    return uuid.uuid4().hex[:12]
 
 
 _load_persist()
@@ -579,14 +696,22 @@ class CreateUserRequest(BaseModel):
     agency_name: Optional[str] = ""          # 機關名稱
 
 
+class UpdateUserProfileRequest(BaseModel):
+    supervisor_domain: Optional[str] = ""
+    supervisor_code: Optional[str] = ""
+    agency_name: Optional[str] = ""
+    email: Optional[str] = None
+    password: Optional[str] = None
+
+
 @app.post("/api/admin/login")
 @limiter.limit("5/minute")
 async def admin_login(request: Request, payload: AdminLoginRequest):
     """Authenticate as admin. Returns a session token (Backward compatibility)."""
-    if not ADMIN_PASSWORD:
-        return {"success": True, "token": "", "message": "No admin password configured"}
-    if not hmac.compare_digest(payload.password, ADMIN_PASSWORD):
+    request.state.audit_email = "admin"
+    if not hmac.compare_digest(payload.password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
         raise HTTPException(status_code=403, detail="管理員密碼錯誤")
+    request.state.audit_role = "admin"
     token = _generate_admin_token()
     return {
         "success": True,
@@ -600,8 +725,6 @@ async def admin_verify(
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")
 ):
     """Check if current admin token is valid (Backward compatibility)."""
-    if not ADMIN_PASSWORD:
-        return {"authenticated": True, "admin_required": False}
     valid = _validate_admin_token(x_admin_token or "")
     return {"authenticated": valid, "admin_required": True}
 
@@ -611,9 +734,11 @@ async def admin_logout(
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")
 ):
     """Invalidate an admin token (Backward compatibility)."""
-    if x_admin_token and x_admin_token in admin_tokens:
-        del admin_tokens[x_admin_token]
-        _save_admin_tokens()
+    if x_admin_token:
+        tkey = _token_key(x_admin_token)
+        if tkey in admin_tokens:
+            del admin_tokens[tkey]
+            _save_admin_tokens()
     return {"success": True}
 
 
@@ -623,16 +748,16 @@ async def auth_login(request: Request, payload: LoginRequest):
     """Unified login for admin and users."""
     email = payload.email.strip()
     password = payload.password
-    
+    email_lower = email.lower()
+    request.state.audit_email = email_lower or "admin"
+
     is_admin = False
-    if ADMIN_PASSWORD and hmac.compare_digest(password, ADMIN_PASSWORD):
-        if not email or email.lower() == "admin":
+    if hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+        if not email or email_lower == "admin":
             is_admin = True
-            
-    if not ADMIN_PASSWORD:
-        is_admin = True
-        
+
     if is_admin:
+        request.state.audit_role = "admin"
         token = _generate_admin_token()
         return {
             "success": True,
@@ -640,25 +765,33 @@ async def auth_login(request: Request, payload: LoginRequest):
             "token": token,
             "expires_in_hours": ADMIN_TOKEN_EXPIRY_HOURS
         }
-        
-    # Check regular user
-    email_lower = email.lower()
-    if email_lower in users:
-        user_info = users[email_lower]
-        if await run_in_threadpool(_verify_password, password, user_info["password_hash"]):
-            token = secrets.token_hex(24)
-            expiry = datetime.now() + timedelta(hours=ADMIN_TOKEN_EXPIRY_HOURS)
-            user_tokens[token] = {"email": email_lower, "expiry": expiry}
-            _save_user_tokens()
-            role = "dgbas" if user_info.get("role") == "dgbas" else "user"
-            return {
-                "success": True,
-                "role": role,
-                "email": email_lower,
-                "token": token,
-                "expires_in_hours": ADMIN_TOKEN_EXPIRY_HOURS
-            }
-            
+
+    # Check regular user (always execute bcrypt to prevent email enumeration timing oracle)
+    user_info = users.get(email_lower)
+    stored_hash = user_info["password_hash"] if user_info else _DUMMY_BCRYPT_HASH
+    verified = await run_in_threadpool(_verify_password, password, stored_hash)
+    if user_info and verified and email_lower in users:
+        # Transparently upgrade legacy SHA-256 hashes to bcrypt
+        if not (stored_hash.startswith("$2b$") or stored_hash.startswith("$2a$")) and \
+           len(password.encode("utf-8")) <= MAX_PASSWORD_BYTES:
+            new_hash = await run_in_threadpool(_hash_password, password)
+            if email_lower in users:
+                users[email_lower]["password_hash"] = new_hash
+                _save_users()
+        raw_token = secrets.token_hex(24)
+        expiry = datetime.now() + timedelta(hours=ADMIN_TOKEN_EXPIRY_HOURS)
+        user_tokens[_token_key(raw_token)] = {"email": email_lower, "expiry": expiry}
+        _save_user_tokens()
+        role = "dgbas" if users[email_lower].get("role") == "dgbas" else "user"
+        request.state.audit_role = role
+        return {
+            "success": True,
+            "role": role,
+            "email": email_lower,
+            "token": raw_token,
+            "expires_in_hours": ADMIN_TOKEN_EXPIRY_HOURS
+        }
+
     raise HTTPException(status_code=403, detail="帳號或密碼錯誤")
 
 
@@ -667,13 +800,10 @@ async def auth_verify(
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")
 ):
     """Check token status and return role + email."""
-    if not ADMIN_PASSWORD:
-        return {"authenticated": True, "role": "admin", "admin_required": False}
-        
     auth = get_current_auth_optional(x_admin_token)
     if auth["role"] == "guest":
         return {"authenticated": False, "role": "guest", "admin_required": True}
-        
+
     return {
         "authenticated": True,
         "role": auth["role"],
@@ -688,11 +818,12 @@ async def auth_logout(
 ):
     """Invalidate any token (admin or user)."""
     if x_admin_token:
-        if x_admin_token in admin_tokens:
-            del admin_tokens[x_admin_token]
+        tkey = _token_key(x_admin_token)
+        if tkey in admin_tokens:
+            del admin_tokens[tkey]
             _save_admin_tokens()
-        elif x_admin_token in user_tokens:
-            del user_tokens[x_admin_token]
+        elif tkey in user_tokens:
+            del user_tokens[tkey]
             _save_user_tokens()
     return {"success": True}
 
@@ -703,7 +834,9 @@ class ChangePasswordRequest(BaseModel):
 
 
 @app.put("/api/auth/change-password")
+@limiter.limit("5/minute")
 async def change_password(
+    request: Request,
     payload: ChangePasswordRequest,
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")
 ):
@@ -714,12 +847,19 @@ async def change_password(
     email = auth["email"]
     if email not in users:
         raise HTTPException(status_code=404, detail="User not found")
+    if not payload.new_password:
+        raise HTTPException(status_code=400, detail="新密碼不可為空")
+    _validate_password_bytes(payload.new_password)
     if not await run_in_threadpool(_verify_password, payload.old_password, users[email]["password_hash"]):
         raise HTTPException(status_code=403, detail="舊密碼錯誤")
-    if len(payload.new_password) < 1:
-        raise HTTPException(status_code=400, detail="新密碼不可為空")
-    users[email]["password_hash"] = await run_in_threadpool(_hash_password, payload.new_password)
-    _save_users()
+    new_hash = await run_in_threadpool(_hash_password, payload.new_password)
+    async with _state_lock:
+        if email not in users:
+            raise HTTPException(status_code=404, detail="User not found")
+        users[email]["password_hash"] = new_hash
+        _save_users()
+        # Revoke all other active sessions for this user
+        _revoke_user_tokens(email, keep_token=x_admin_token)
     return {"success": True}
 
 
@@ -747,58 +887,66 @@ async def create_user(payload: CreateUserRequest, auth=Depends(check_admin_or_dg
     email = payload.email.strip().lower()
     if not email:
         raise HTTPException(status_code=400, detail="Email cannot be empty")
-    
+
     if not EMAIL_RE.fullmatch(email):
         raise HTTPException(status_code=400, detail="Invalid email address")
     if not payload.password:
         raise HTTPException(status_code=400, detail="密碼不可為空")
-        
+    _validate_password_bytes(payload.password)
+
     if email in users:
         raise HTTPException(status_code=400, detail="User already exists")
-        
+    if auth["role"] == "dgbas" and any((s.email or "").strip().lower() == email for s in sessions.values()):
+        raise HTTPException(status_code=403, detail="此 Email 已有既有專案歸屬，主計總處無法建立同名帳號")
+
+    sup = _resolve_supervisor(payload.supervisor_domain, payload.supervisor_code)
     pwd_hash = await run_in_threadpool(_hash_password, payload.password)
-    if email in users:   # re-check: another request may have created it while hashing
-        raise HTTPException(status_code=400, detail="User already exists")
-    users[email] = {
-        "password_hash": pwd_hash,
-        "created_at": datetime.now().isoformat(),
-        "supervisor": _resolve_supervisor(payload.supervisor_domain, payload.supervisor_code),
-        "agency_name": (payload.agency_name or "").strip()
-    }
-    _save_users()
+    async with _state_lock:
+        if email in users:   # re-check: another request may have created it while hashing
+            raise HTTPException(status_code=400, detail="User already exists")
+        users[email] = {
+            "password_hash": pwd_hash,
+            "created_at": datetime.now().isoformat(),
+            "supervisor": sup,
+            "agency_name": (payload.agency_name or "").strip()
+        }
+        _save_users()
     return {"success": True, "message": f"User {email} created successfully"}
 
 
 @app.put("/api/admin/users/{email}/profile")
-async def set_user_profile(email: str, payload: CreateUserRequest, auth=Depends(check_admin_or_dgbas)):
+async def set_user_profile(email: str, payload: UpdateUserProfileRequest, auth=Depends(check_admin_or_dgbas)):
     """Update a user's 主管機關 and 機關名稱. Admin or 主計總處."""
     email = email.strip().lower()
     if email not in users:
         raise HTTPException(status_code=404, detail="User not found")
     _guard_dgbas_target(auth, email)
-    users[email]["supervisor"] = _resolve_supervisor(payload.supervisor_domain, payload.supervisor_code)
-    users[email]["agency_name"] = (payload.agency_name or "").strip()
-    _save_users()
+    sup = _resolve_supervisor(payload.supervisor_domain, payload.supervisor_code)
+    async with _state_lock:
+        if email not in users:
+            raise HTTPException(status_code=404, detail="User not found")
+        users[email]["supervisor"] = sup
+        users[email]["agency_name"] = (payload.agency_name or "").strip()
+        _save_users()
     return {"success": True, "supervisor": users[email]["supervisor"], "agency_name": users[email]["agency_name"]}
 
 
 @app.delete("/api/admin/users/{email}")
 async def delete_user(email: str, auth=Depends(check_admin_or_dgbas)):
-    """Delete a user. Admin or 主計總處 (主計總處 cannot delete other 主計總處)."""
+    """Delete a user. Admin or 主計總處 (主計總處 cannot delete other 主計總處 or users owning projects)."""
     email = email.strip().lower()
     if email not in users:
         raise HTTPException(status_code=404, detail="User not found")
     _guard_dgbas_target(auth, email)
+    if auth["role"] == "dgbas" and any((s.email or "").strip().lower() == email for s in sessions.values()):
+        raise HTTPException(status_code=403, detail="該使用者名下尚有專案，主計總處無法刪除")
 
-    del users[email]
-    _save_users()
-    
-    # Revoke tokens for deleted user
-    tokens_to_del = [t for t, val in user_tokens.items() if val["email"] == email]
-    for t in tokens_to_del:
-        del user_tokens[t]
-    if tokens_to_del:
-        _save_user_tokens()
+    async with _state_lock:
+        if email not in users:
+            raise HTTPException(status_code=404, detail="User not found")
+        del users[email]
+        _save_users()
+        _revoke_user_tokens(email)
 
     return {"success": True, "message": f"User {email} deleted successfully"}
 
@@ -816,17 +964,14 @@ async def set_user_role(email: str, payload: SetRoleRequest, _admin=Depends(chec
     role = (payload.role or "").strip()
     if role not in ("", "dgbas"):
         raise HTTPException(status_code=400, detail="Invalid role")
-    if role:
-        users[email]["role"] = role
-    else:
-        users[email].pop("role", None)
-    _save_users()
-    # Revoke existing tokens so the new role takes effect on next login
-    tokens_to_del = [t for t, val in user_tokens.items() if val["email"] == email]
-    for t in tokens_to_del:
-        del user_tokens[t]
-    if tokens_to_del:
-        _save_user_tokens()
+    async with _state_lock:
+        if role:
+            users[email]["role"] = role
+        else:
+            users[email].pop("role", None)
+        _save_users()
+        # Revoke existing tokens so the new role takes effect on next login
+        _revoke_user_tokens(email)
     return {"success": True, "role": role}
 
 
@@ -839,7 +984,8 @@ async def get_audit_log(
 ):
     """Return recent audit-log entries (newest first). Admin or 主計總處."""
     limit = max(1, min(limit, 2000))
-    return {"entries": _read_audit(limit, email, action)}
+    entries = await run_in_threadpool(_read_audit, limit, email, action)
+    return {"entries": entries}
 
 
 # ── Template locking (fixed columns, variable rows) ──────
@@ -864,18 +1010,27 @@ def _is_locked(tcell):
 def _enforce_template_locks(tpl, data):
     """Restore locked template cells (header row, prefilled labels/values) in a submission.
 
+    Ensures respondents cannot drop locked template rows or tamper with locked cells.
     Formula cells keep the client's computed value; rows beyond the template are untouched.
     """
     if not tpl or not data:
         return data
-    data[0] = [dict(c) for c in tpl[0]]
-    for r in range(1, min(len(tpl), len(data))):
+    data[0] = [dict(c) if isinstance(c, dict) else {"value": str(c or "")} for c in (tpl[0] or [])]
+    # Prevent respondents from silently dropping template rows
+    while len(data) < len(tpl):
+        r_idx = len(data)
+        data.append([
+            {"value": c.get("value", "") if (isinstance(c, dict) and _is_locked(c) and not c.get("_formula")) else ""}
+            for c in (tpl[r_idx] or [])
+        ])
+    for r in range(1, len(tpl)):
         for c, tcell in enumerate(tpl[r] or []):
             if not isinstance(tcell, dict) or tcell.get("_formula") or not _is_locked(tcell):
                 continue
             while len(data[r]) <= c:
                 data[r].append({"value": ""})
-            data[r][c] = {**data[r][c], "value": tcell.get("value", "")}
+            cur = data[r][c] if isinstance(data[r][c], dict) else {}
+            data[r][c] = {**cur, "value": tcell.get("value", "")}
     return data
 
 
@@ -904,15 +1059,22 @@ def _load_active_funds():
 
 
 def _resolve_supervisor(domain, code):
-    """Build a supervisor record {domain, code, name} from the registry, or None."""
+    """Build a supervisor record {domain, code, name} from the registry, or None if cleared.
+
+    Raises 400 if non-empty domain/code does not exist in the registry.
+    """
     domain = (domain or "").strip()
     code = (code or "").strip()
-    if not domain or not code:
+    if not domain and not code:
         return None
-    dd = registry.get_registry().get("domains", {}).get(domain, {})
+    if not domain or not code:
+        raise HTTPException(status_code=400, detail="主管機關類別與代碼必須同時指定")
+    dd = registry.get_registry().get("domains", {}).get(domain)
+    if not dd:
+        raise HTTPException(status_code=400, detail="無效的主管機關類別")
     name = dd.get("supervisors", {}).get(code)
     if not name:
-        return None
+        raise HTTPException(status_code=400, detail="無效的主管機關代碼")
     return {"domain": domain, "code": code, "name": name}
 
 
@@ -962,13 +1124,24 @@ class SupervisorPayload(BaseModel):
 async def upsert_supervisor_api(payload: SupervisorPayload, _admin=Depends(check_admin)):
     try:
         registry.upsert_supervisor(payload.domain, payload.code.strip(), payload.name.strip())
-    except KeyError as e:
+    except (KeyError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"success": True}
 
 
 @app.delete("/api/admin/supervisors/{domain}/{code}")
 async def delete_supervisor_api(domain: str, code: str, _admin=Depends(check_admin)):
+    ref_funds = registry.supervisor_referenced_by_funds(domain, code)
+    ref_users = [
+        em for em, info in users.items()
+        if (info.get("supervisor") or {}).get("domain") == domain
+        and (info.get("supervisor") or {}).get("code") == code
+    ]
+    if ref_funds or ref_users:
+        raise HTTPException(
+            status_code=409,
+            detail=f"仍有 {len(ref_funds)} 個基金與 {len(ref_users)} 位使用者參照此主管機關，無法刪除"
+        )
     try:
         registry.delete_supervisor(domain, code)
     except KeyError as e:
@@ -978,11 +1151,9 @@ async def delete_supervisor_api(domain: str, code: str, _admin=Depends(check_adm
 
 @app.get("/api/consolidate")
 async def consolidate(auth=Depends(check_admin_or_supervisor)):
-    """Cross-project consolidation grouped 主管機關 → 機關 → 基金. Admin only.
+    """Cross-project consolidation grouped 主管機關 → 機關 → 基金.
 
-    主管機關 / 機關名稱 come from the project owner's user profile; 基金 is taken
-    from each row's designated fund column and normalized against the official
-    registry (alias + fuzzy match) to obtain the canonical name and 基金編號.
+    Admin sees all funds; 主管機關 users see only funds belonging to their authority.
     """
     UNSET = ("zzz", "（未設定主管機關）")
     groups = {}   # (sup_code, sup_name) -> { agency -> { (fund_code, fund_name) -> node } }
@@ -1002,16 +1173,19 @@ async def consolidate(auth=Depends(check_admin_or_supervisor)):
 
         for r in responses:
             rdata = r.get("data", []) or []
-            header = [c.get("value", "") for c in (rdata[0] if rdata else [])]
+            header = [c.get("value", "") if isinstance(c, dict) else "" for c in (rdata[0] if rdata else [])]
             for ri in range(1, len(rdata)):
                 row = rdata[ri] or []
                 if not _row_filled(tpl, ri, row, fund_col):
                     continue
                 cell = row[fund_col] if 0 <= fund_col < len(row) else None
                 fund_raw = str(cell.get("value") or "").strip() if isinstance(cell, dict) else ""
-                if not fund_raw or not _fund_in_scope(auth, fund_raw):
+                if not fund_raw:
                     continue
                 m = registry.match_fund(fund_raw)
+                if auth.get("supervisor") is not None:
+                    if not m or (m["domain"], m["supervisor"]) != auth["supervisor"]:
+                        continue
                 fund_code = m["code"] if m else ""
                 fund_name = m["name"] if m else fund_raw
                 entry = {
@@ -1049,11 +1223,38 @@ async def get_active_funds_api(_admin=Depends(check_admin)):
     return _load_active_funds()
 
 
+def _validate_active_funds_payload(payload):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="active_funds 必須為 JSON 物件")
+    if "aliasMap" in payload:
+        am = payload["aliasMap"]
+        if not isinstance(am, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in am.items()):
+            raise HTTPException(status_code=400, detail="aliasMap 格式錯誤")
+    for dom in ("enterprise", "special"):
+        if dom not in payload:
+            continue
+        dd = payload[dom]
+        if not isinstance(dd, dict) or not isinstance(dd.get("funds", []), list):
+            raise HTTPException(status_code=400, detail=f"{dom}.funds 格式錯誤")
+        for entry in dd.get("funds", []):
+            if isinstance(entry, str):
+                continue
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                kids = entry.get("children", [])
+                if isinstance(kids, list) and all(isinstance(k, str) for k in kids):
+                    continue
+            raise HTTPException(status_code=400, detail=f"{dom}.funds 項目格式錯誤")
+
+
 @app.post("/api/active-funds")
 async def save_active_funds_api(request: Request, _admin=Depends(check_admin)):
     """Save updated active funds config. Admin only."""
     global _active_funds_cache
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    _validate_active_funds_payload(payload)
     p = Path(__file__).parent / "active_funds.json"
     atomic_write_text(p, json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     _active_funds_cache = payload
@@ -1062,7 +1263,7 @@ async def save_active_funds_api(request: Request, _admin=Depends(check_admin)):
 
 @app.get("/api/fund-coverage")
 async def fund_coverage_api(auth=Depends(check_admin_or_supervisor)):
-    """Compare uploaded response fund names against active funds list. Admin only."""
+    """Compare uploaded response fund names against active funds list (scoped by authority)."""
     af = _load_active_funds()
     alias_map = af.get("aliasMap", {})
 
@@ -1096,6 +1297,7 @@ async def fund_coverage_api(auth=Depends(check_admin_or_supervisor)):
         total = 0
         covered = 0
         for entry in dd.get("funds", []):
+            parent_in_scope = True
             # 主管機關 users only see their own funds (a parent stays if any child is theirs)
             if auth["supervisor"]:
                 if isinstance(entry, str):
@@ -1103,7 +1305,8 @@ async def fund_coverage_api(auth=Depends(check_admin_or_supervisor)):
                         continue
                 elif isinstance(entry, dict):
                     kids = [k for k in entry.get("children", []) if _fund_in_scope(auth, k)]
-                    if not kids and not _fund_in_scope(auth, entry["name"]):
+                    parent_in_scope = _fund_in_scope(auth, entry["name"])
+                    if not kids and not parent_in_scope:
                         continue
                     entry = {**entry, "children": kids}
             if isinstance(entry, str):
@@ -1115,10 +1318,13 @@ async def fund_coverage_api(auth=Depends(check_admin_or_supervisor)):
                 parent_name = entry["name"]
                 children = entry.get("children", [])
                 kids = [{"name": c, "uploaded": c in uploaded} for c in children]
-                dom_funds.append({"name": parent_name, "uploaded": parent_name in uploaded, "children": kids})
-                total += 1 + len(kids)
-                if parent_name in uploaded:
-                    covered += 1
+                parent_uploaded = (parent_name in uploaded) if parent_in_scope else False
+                dom_funds.append({"name": parent_name, "uploaded": parent_uploaded, "children": kids})
+                if parent_in_scope:
+                    total += 1
+                    if parent_uploaded:
+                        covered += 1
+                total += len(kids)
                 covered += sum(1 for k in kids if k["uploaded"])
         result[dom] = {
             "label": dd.get("label", dom),
@@ -1129,48 +1335,98 @@ async def fund_coverage_api(auth=Depends(check_admin_or_supervisor)):
     return result
 
 
+_GA_BLOCK_RE = re.compile(
+    r"<!--\s*Google tag \(gtag\.js\)\s*-->.*?</script>\s*<script>.*?</script>",
+    re.DOTALL,
+)
+
+
+def _serve_frontend(head_script: str, head_style: str, *, strip_analytics: bool = False):
+    frontend_path = Path(__file__).parent.parent / "frontend" / "index.html"
+    if not frontend_path.exists():
+        return None
+    html_text = frontend_path.read_text(encoding='utf-8')
+    if strip_analytics:
+        html_text = _GA_BLOCK_RE.sub("", html_text)
+    safe_script = head_script.replace("</", "<\\/")
+    html_text = html_text.replace("</head>", f"{safe_script}{head_style}</head>")
+    return HTMLResponse(
+        content=html_text,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
 @app.get("/")
 async def root():
     """Serve the main frontend page (project management)."""
-    frontend_path = Path(__file__).parent.parent / "frontend" / "index.html"
-    if frontend_path.exists():
-        html = frontend_path.read_text(encoding='utf-8')
-        admin_required = 'true' if ADMIN_PASSWORD else 'false'
-        head_script = f'<script>window.LANDING_MODE="projects";window.ADMIN_REQUIRED={admin_required};</script>'
-        head_style = '<style>#editor{display:none!important}#fill-mode{display:none!important}#fill-banner{display:none!important}</style>'
-        html = html.replace("</head>", f"{head_script}{head_style}</head>")
-        return HTMLResponse(content=html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
-    return {"message": "Budget Table Editor API", "version": "1.0.0"}
+    resp = _serve_frontend(
+        '<script>window.LANDING_MODE="projects";window.ADMIN_REQUIRED=true;</script>',
+        '<style>#editor{display:none!important}#fill-mode{display:none!important}#fill-banner{display:none!important}</style>',
+    )
+    return resp if resp is not None else {"message": "Budget Table Editor API", "version": "1.0.0"}
 
 
 @app.get("/create")
 async def create_page():
     """Serve project creation page without listing other projects."""
-    frontend_path = Path(__file__).parent.parent / "frontend" / "index.html"
-    if frontend_path.exists():
-        html = frontend_path.read_text(encoding='utf-8')
-        head_script = '<script>window.LANDING_MODE="create";window.ADMIN_REQUIRED=false;</script>'
-        head_style = '<style>#editor{display:none!important}#fill-mode{display:none!important}#fill-banner{display:none!important}</style>'
-        html = html.replace("</head>", f"{head_script}{head_style}</head>")
-        return HTMLResponse(content=html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
-    return {"message": "Budget Table Editor API", "version": "1.0.0"}
+    resp = _serve_frontend(
+        '<script>window.LANDING_MODE="create";window.ADMIN_REQUIRED=true;</script>',
+        '<style>#editor{display:none!important}#fill-mode{display:none!important}#fill-banner{display:none!important}</style>',
+    )
+    return resp if resp is not None else {"message": "Budget Table Editor API", "version": "1.0.0"}
 
 
 @app.get("/editor/{session_id}")
 async def editor_page(session_id: str):
-    """Serve editor page for a specific session."""
-    frontend_path = Path(__file__).parent.parent / "frontend" / "index.html"
-    if not frontend_path.exists():
-        raise HTTPException(status_code=404, detail="Page not found")
+    """Serve editor page for a specific session (GA stripped to protect session URLs & credentials)."""
     if session_id not in sessions:
         raise HTTPException(status_code=404, detail="Session not found")
-    html = frontend_path.read_text(encoding='utf-8')
-    # Inject EDIT_SESSION_ID and hide projects/fill, show editor
-    admin_required = 'true' if ADMIN_PASSWORD else 'false'
-    head_script = f'<script>window.EDIT_SESSION_ID="{session_id}";window.ADMIN_REQUIRED={admin_required};</script>'
-    head_style = '<style>#projects-section{display:none!important}#fill-mode{display:none!important}#fill-banner{display:none!important}#editor{display:block!important}</style>'
-    html = html.replace("</head>", f"{head_script}{head_style}</head>")
-    return HTMLResponse(content=html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
+    resp = _serve_frontend(
+        f'<script>window.EDIT_SESSION_ID={json.dumps(session_id)};window.ADMIN_REQUIRED=true;</script>',
+        '<style>#projects-section{display:none!important}#fill-mode{display:none!important}#fill-banner{display:none!important}#editor{display:block!important}</style>',
+        strip_analytics=True,
+    )
+    if resp is None:
+        raise HTTPException(status_code=404, detail="Page not found")
+    return resp
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    """Stream-read an UploadFile, aborting immediately if size exceeds max_bytes."""
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large. Maximum {max_bytes // (1024*1024)}MB allowed."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _validate_table_data(data, max_rows=MAX_SUBMIT_ROWS, max_cols=MAX_SUBMIT_COLS, max_cells=MAX_SUBMIT_CELLS):
+    """Validate that data is a list[list[dict]] within safe size bounds."""
+    if not isinstance(data, list) or len(data) > max_rows:
+        raise HTTPException(status_code=400, detail=f"資料格式錯誤或超過最大列數上限（{max_rows}）")
+    total_cells = 0
+    for row in data:
+        if not isinstance(row, list) or len(row) > max_cols:
+            raise HTTPException(status_code=400, detail=f"資料列格式錯誤或超過最大欄數上限（{max_cols}）")
+        total_cells += len(row)
+        if total_cells > max_cells:
+            raise HTTPException(status_code=413, detail=f"表格總儲存格數超出上限（{max_cells}）")
+        for cell in row:
+            if not isinstance(cell, dict):
+                raise HTTPException(status_code=400, detail="儲存格必須為物件格式")
 
 
 @app.post("/api/upload-xlsx")
@@ -1192,38 +1448,36 @@ async def upload_xlsx(
         raise HTTPException(status_code=403, detail="主計總處為唯讀權限，無法建立專案")
     if auth["role"] == "user":
         email = auth["email"]
-    if not file.filename or not file.filename.endswith('.xlsx'):
+    else:
+        email = (email or "").strip().lower()
+    if not file.filename or not file.filename.lower().endswith('.xlsx'):
         raise HTTPException(status_code=400, detail="Only .xlsx files are supported")
+    if password:
+        _validate_password_bytes(password)
 
-    # Check file size
-    contents = await file.read()
-    if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"File too large. Maximum {MAX_UPLOAD_BYTES // (1024*1024)}MB allowed.")
-    await file.seek(0)
+    contents = await _read_upload_bounded(file, MAX_UPLOAD_BYTES)
 
-    # Save uploaded file
-    session_id = str(uuid.uuid4())[:8]
+    session_id = _new_id(sessions)
     # Path(...).name strips any directory components from the client filename
     file_path = UPLOAD_DIR / f"{session_id}_{Path(file.filename).name}"
 
     try:
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        file_path.write_bytes(contents)
 
-        # Process the XLSX file
-        result = process_xlsx(str(file_path), sheet_index, mode=mode, header_row=header_row)
+        # Process the XLSX file in threadpool to avoid blocking the event loop
+        result = await run_in_threadpool(process_xlsx, str(file_path), sheet_index, mode, header_row)
 
         password_hash = ""
         if password:
             password_hash = await run_in_threadpool(_hash_password, password)
 
+        now_iso = datetime.now().isoformat()
         if mode == 'form':
-            # Form mode
             session = SessionData(
                 id=session_id,
                 name=name if name else file.filename,
-                created_at=datetime.now().isoformat(),
-                updated_at=datetime.now().isoformat(),
+                created_at=now_iso,
+                updated_at=now_iso,
                 original_html="",
                 original_json=[],
                 metadata=result['metadata'],
@@ -1232,9 +1486,9 @@ async def upload_xlsx(
                 email=email,
                 password_hash=password_hash
             )
-
-            sessions[session_id] = session
-            _save_session(session_id)
+            async with _state_lock:
+                sessions[session_id] = session
+                _save_session(session_id)
 
             return {
                 "success": True,
@@ -1243,12 +1497,11 @@ async def upload_xlsx(
                 "metadata": result['metadata']
             }
         else:
-            # Table mode (default)
             session = SessionData(
                 id=session_id,
                 name=name if name else file.filename,
-                created_at=datetime.now().isoformat(),
-                updated_at=datetime.now().isoformat(),
+                created_at=now_iso,
+                updated_at=now_iso,
                 original_html=result['html'],
                 original_json=result['json'],
                 metadata=result['metadata'],
@@ -1256,9 +1509,9 @@ async def upload_xlsx(
                 email=email,
                 password_hash=password_hash
             )
-
-            sessions[session_id] = session
-            _save_session(session_id)
+            async with _state_lock:
+                sessions[session_id] = session
+                _save_session(session_id)
 
             return {
                 "success": True,
@@ -1268,22 +1521,31 @@ async def upload_xlsx(
                 "metadata": result['metadata']
             }
 
-    except Exception as e:
-        # Clean up file on error
+    except HTTPException:
         if file_path.exists():
-            file_path.unlink()
+            file_path.unlink(missing_ok=True)
+        raise
+    except ValueError as e:
+        sessions.pop(session_id, None)
+        if file_path.exists():
+            file_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        sessions.pop(session_id, None)
+        if file_path.exists():
+            file_path.unlink(missing_ok=True)
         logger.error("Error processing uploaded file (session %s): %s", session_id, e, exc_info=True)
         raise HTTPException(status_code=500, detail="無法處理此檔案，請確認為有效的 XLSX 檔案")
 
 
 @app.get("/api/sessions")
 async def list_sessions(auth=Depends(get_current_auth)):
-    """List active editing sessions. Admin/主計總處 see all, users see only their own."""
+    """List active editing sessions. Admin/主計總處 see all; users see own and same-authority projects."""
     if auth["role"] in ("admin", "dgbas"):
         visible_sessions = list(sessions.values())
     elif auth["role"] == "user":
         visible_sessions = [s for s in sessions.values()
-                            if s.email == auth["email"] or _same_supervisor(auth, s)]
+                            if _is_owner(auth, s) or _same_supervisor(auth, s)]
     else:
         visible_sessions = []
 
@@ -1299,7 +1561,7 @@ async def list_sessions(auth=Depends(get_current_auth)):
                 "published": s.id in published_forms,
                 "share_token": published_forms.get(s.id),
                 "response_count": len(response_store.get(s.id, [])),
-                "can_edit": auth["role"] == "admin" or (auth["role"] == "user" and s.email == auth["email"]),
+                "can_edit": auth["role"] == "admin" or _is_owner(auth, s),
             }
             for s in visible_sessions
         ]
@@ -1317,10 +1579,15 @@ async def get_session(
     """Get session data by ID. Protected by project password or auth."""
     session = check_session_auth(session_id, x_project_password, None, x_admin_token)
     auth = get_current_auth_optional(x_admin_token)
-    can_edit = (auth["role"] == "admin"
-                or (auth["role"] == "user" and session.email == auth["email"])
-                or (auth["role"] != "dgbas" and bool(session.password_hash) and bool(x_project_password)
-                    and _verify_password(x_project_password, session.password_hash)))
+    can_edit = auth["role"] == "admin" or _is_owner(auth, session)
+    if not can_edit and auth["role"] != "dgbas" and session.password_hash and x_project_password:
+        # Enforce lockout even for same-supervisor callers to prevent password-guessing oracle
+        _check_pwd_lockout(session_id)
+        if await run_in_threadpool(_verify_password, x_project_password, session.password_hash):
+            _pwd_failures.pop(session_id, None)
+            can_edit = True
+        else:
+            _record_pwd_failure(session_id)
     return {
         "id": session.id,
         "name": session.name,
@@ -1347,13 +1614,17 @@ async def save_session(
     session = check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
     if request.fund_col is not None and request.fund_col < 0:
         raise HTTPException(status_code=400, detail="fund_col must be >= 0")
-    session.current_data = request.data
-    if request.name:
-        session.name = request.name
-    if request.fund_col is not None:
-        session.fund_col = request.fund_col
-    session.updated_at = datetime.now().isoformat()
-    _save_session(session_id)
+    _validate_table_data(request.data)
+    async with _state_lock:
+        if session_id not in sessions:
+            raise HTTPException(status_code=404, detail="Session not found")
+        session.current_data = request.data
+        if request.name:
+            session.name = request.name
+        if request.fund_col is not None:
+            session.fund_col = request.fund_col
+        session.updated_at = datetime.now().isoformat()
+        _save_session(session_id)
 
     return {"success": True, "updated_at": session.updated_at}
 
@@ -1398,17 +1669,24 @@ async def import_json(
     """Import JSON data into session."""
     session = check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
     try:
-        content = await file.read()
+        content = await _read_upload_bounded(file, MAX_UPLOAD_BYTES)
         data = json.loads(content.decode('utf-8'))
+        if not isinstance(data, dict) or 'data' not in data:
+            raise HTTPException(status_code=400, detail="JSON 必須包含 data 欄位")
+        _validate_table_data(data['data'])
 
-        if 'data' in data:
+        async with _state_lock:
+            if session_id not in sessions:
+                raise HTTPException(status_code=404, detail="Session not found")
             session.current_data = data['data']
-        session.updated_at = datetime.now().isoformat()
-        _save_session(session_id)
+            session.updated_at = datetime.now().isoformat()
+            _save_session(session_id)
 
         return {"success": True, "message": "JSON imported successfully"}
 
-    except json.JSONDecodeError:
+    except HTTPException:
+        raise
+    except (json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="Invalid JSON file")
     except Exception as e:
         logger.error("Error importing JSON (session %s): %s", session_id, e, exc_info=True)
@@ -1427,11 +1705,10 @@ async def reset_session(
 
     # Reset form_data to original by re-processing the uploaded file
     if session.form_data:
-        pattern = str(UPLOAD_DIR / f"{session_id}_*.xlsx")
-        files = glob.glob(pattern)
+        files = [f for f in UPLOAD_DIR.glob(f"{session_id}_*") if f.name.lower().endswith(".xlsx")]
         if files:
             try:
-                result = process_xlsx(files[0], mode='form')
+                result = await run_in_threadpool(process_xlsx, str(files[0]), None, 'form', None)
                 session.form_data = result.get('form')
             except Exception as e:
                 logger.warning("Failed to re-process XLSX for reset (session %s): %s", session_id, e)
@@ -1457,22 +1734,36 @@ async def reparse_session(
     session = check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
     if response_store.get(session_id):
         raise HTTPException(status_code=409, detail="已有填表回應，無法變更工作表或標題列")
-    files = glob.glob(str(UPLOAD_DIR / f"{session_id}_*.xlsx"))
+    files = [f for f in UPLOAD_DIR.glob(f"{session_id}_*") if f.name.lower().endswith(".xlsx")]
     if not files:
         raise HTTPException(status_code=404, detail="找不到原始 Excel 檔，請重新上傳")
     if payload.header_row is not None and payload.header_row < 1:
         raise HTTPException(status_code=400, detail="header_row must be >= 1")
+    if payload.sheet_index is not None and payload.sheet_index < 0:
+        raise HTTPException(status_code=400, detail="sheet_index must be >= 0")
     try:
-        result = process_xlsx(files[0], payload.sheet_index, mode='table', header_row=payload.header_row)
+        result = await run_in_threadpool(
+            process_xlsx, str(files[0]), payload.sheet_index, 'table', payload.header_row
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error("Reparse failed (session %s): %s", session_id, e, exc_info=True)
         raise HTTPException(status_code=500, detail="無法重新解析此 Excel 檔")
-    session.original_html = result['html']
-    session.original_json = result['json']
-    session.current_data = result['json']
-    session.metadata = result['metadata']
-    session.updated_at = datetime.now().isoformat()
-    _save_session(session_id)
+    async with _state_lock:
+        if session_id not in sessions:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if response_store.get(session_id):
+            raise HTTPException(status_code=409, detail="已有填表回應，無法變更工作表或標題列")
+        session.original_html = result['html']
+        session.original_json = result['json']
+        session.current_data = result['json']
+        session.metadata = result['metadata']
+        col_count = result['metadata'].get('col_count', 0)
+        if session.fund_col and col_count and session.fund_col >= col_count:
+            session.fund_col = 0
+        session.updated_at = datetime.now().isoformat()
+        _save_session(session_id)
     return {"success": True, "json": result['json'], "metadata": result['metadata']}
 
 
@@ -1483,36 +1774,55 @@ async def delete_session(
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")
 ):
     """Delete a session and all associated data. Protected by project password or auth."""
-    session = check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
-    del sessions[session_id]
+    check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
+    async with _state_lock:
+        if session_id not in sessions:
+            raise HTTPException(status_code=404, detail="Session not found")
+        del sessions[session_id]
+        _pwd_failures.pop(session_id, None)
 
-    # Clean up session JSON file
-    session_file = DATA_DIR / f"session_{session_id}.json"
-    session_file.unlink(missing_ok=True)
+        # Clean up session JSON file
+        session_file = DATA_DIR / f"session_{session_id}.json"
+        session_file.unlink(missing_ok=True)
 
-    # Clean up publish/response stores
-    if session_id in published_forms:
-        token = published_forms.pop(session_id)
-        publish_store.pop(token, None)
-        _save_persist("publish_store")
-        _save_persist("published_forms")
+        # Clean up publish/response stores
+        if session_id in published_forms:
+            token = published_forms.pop(session_id)
+            publish_store.pop(token, None)
+            _save_persist("publish_store")
+            _save_persist("published_forms")
 
-    if session_id in response_store:
-        del response_store[session_id]
-        _save_persist("response_store")
+        if session_id in response_store:
+            del response_store[session_id]
+            _save_persist("response_store")
 
-    # Clean up uploaded XLSX files
-    for f in UPLOAD_DIR.glob(f"{session_id}_*"):
-        f.unlink(missing_ok=True)
+        # Clean up uploaded XLSX files
+        for f in UPLOAD_DIR.glob(f"{session_id}_*"):
+            f.unlink(missing_ok=True)
 
-    _save_session(session_id)  # updates index
+        _save_session(session_id)  # updates index
     return {"success": True, "message": "Session deleted"}
+
+
+_TEMPLATE_ID_RE = re.compile(r"^[0-9a-f]{8,12}$")
+
+
+def _template_path(template_id: str) -> Path:
+    """Validate template_id format and enforce containment within TEMPLATE_DIR."""
+    if not _TEMPLATE_ID_RE.fullmatch(template_id or ""):
+        raise HTTPException(status_code=404, detail="Template not found")
+    path = (TEMPLATE_DIR / f"template_{template_id}.json").resolve()
+    if not path.is_relative_to(TEMPLATE_DIR.resolve()):
+        raise HTTPException(status_code=404, detail="Template not found")
+    return path
 
 
 @app.post("/api/templates/save")
 async def save_template(request: TemplateData, _admin=Depends(check_admin)):
     """Save current data as a reusable template. Requires admin auth."""
-    template_id = str(uuid.uuid4())[:8]
+    _validate_table_data(request.data)
+    existing_ids = {f.stem.removeprefix("template_") for f in TEMPLATE_DIR.glob("template_*.json")}
+    template_id = _new_id(existing_ids)
     template_path = TEMPLATE_DIR / f"template_{template_id}.json"
 
     template_data = {
@@ -1536,14 +1846,15 @@ async def save_template_from_session(session_id: str, _admin=Depends(check_admin
     if session_id not in sessions:
         raise HTTPException(status_code=404, detail="Session not found")
     s = sessions[session_id]
-    email = s.email or ""
+    email = (s.email or "").strip().lower()
     supervisor_name = ""
     if email and email in users:
         sup = users[email].get("supervisor")
         if sup:
             supervisor_name = sup.get("name", "")
 
-    template_id = str(uuid.uuid4())[:8]
+    existing_ids = {f.stem.removeprefix("template_") for f in TEMPLATE_DIR.glob("template_*.json")}
+    template_id = _new_id(existing_ids)
     template_path = TEMPLATE_DIR / f"template_{template_id}.json"
     tpl = {
         "id": template_id,
@@ -1583,7 +1894,7 @@ async def list_templates(auth=Depends(check_admin_or_dgbas)):
 @app.get("/api/templates/{template_id}")
 async def get_template(template_id: str, auth=Depends(check_admin_or_dgbas)):
     """Read a single template's full content (read-only). Admin or 主計總處."""
-    template_path = TEMPLATE_DIR / f"template_{template_id}.json"
+    template_path = _template_path(template_id)
     if not template_path.exists():
         raise HTTPException(status_code=404, detail="Template not found")
     return json.loads(template_path.read_text(encoding='utf-8'))
@@ -1592,7 +1903,7 @@ async def get_template(template_id: str, auth=Depends(check_admin_or_dgbas)):
 @app.delete("/api/templates/{template_id}")
 async def delete_template(template_id: str, _admin=Depends(check_admin)):
     """Delete a template. Requires admin auth."""
-    template_path = TEMPLATE_DIR / f"template_{template_id}.json"
+    template_path = _template_path(template_id)
     if not template_path.exists():
         raise HTTPException(status_code=404, detail="Template not found")
     template_path.unlink()
@@ -1602,27 +1913,27 @@ async def delete_template(template_id: str, _admin=Depends(check_admin)):
 @app.post("/api/templates/{template_id}/load")
 async def load_template(template_id: str, _admin=Depends(check_admin)):
     """Load a template and create a new session from it. Requires admin auth."""
-    template_path = TEMPLATE_DIR / f"template_{template_id}.json"
+    template_path = _template_path(template_id)
     if not template_path.exists():
         raise HTTPException(status_code=404, detail="Template not found")
 
     template_data = json.loads(template_path.read_text(encoding='utf-8'))
 
-    session_id = str(uuid.uuid4())[:8]
-    session = SessionData(
-        id=session_id,
-        name=template_data.get('name', 'Untitled'),
-        created_at=datetime.now().isoformat(),
-        updated_at=datetime.now().isoformat(),
-        original_html="",
-        original_json=template_data.get('data', []),
-        metadata=template_data.get('metadata', {}),
-        current_data=template_data.get('data', [])
-    )
-
-    sessions[session_id] = session
-
-    _save_session(session_id)
+    async with _state_lock:
+        session_id = _new_id(sessions)
+        now_iso = datetime.now().isoformat()
+        session = SessionData(
+            id=session_id,
+            name=template_data.get('name', 'Untitled'),
+            created_at=now_iso,
+            updated_at=now_iso,
+            original_html="",
+            original_json=template_data.get('data', []),
+            metadata=template_data.get('metadata', {}),
+            current_data=template_data.get('data', [])
+        )
+        sessions[session_id] = session
+        _save_session(session_id)
     return {"success": True, "session_id": session_id}
 
 
@@ -1663,21 +1974,28 @@ async def publish_form(
     """Publish a form for others to fill. Protected by project password or auth."""
     session = check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
 
-    if session_id in published_forms:
-        token = published_forms[session_id]
-    else:
-        # Unguessable share token (≈128-bit) — this token is the only access
-        # control for public fill links, so it must resist enumeration.
-        token = secrets.token_urlsafe(16)
-        publish_store[token] = session_id
-        published_forms[session_id] = token
-        _save_persist("publish_store")
-        _save_persist("published_forms")
+    async with _state_lock:
+        if session_id not in sessions:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if session_id in published_forms:
+            token = published_forms[session_id]
+            pub_at = session.published_at or session.updated_at or datetime.now().isoformat()
+        else:
+            # Unguessable share token (≈128-bit) — this token is the only access
+            # control for public fill links, so it must resist enumeration.
+            token = secrets.token_urlsafe(16)
+            pub_at = datetime.now().isoformat()
+            session.published_at = pub_at
+            publish_store[token] = session_id
+            published_forms[session_id] = token
+            _save_persist("publish_store")
+            _save_persist("published_forms")
+            _save_session(session_id)
 
     return PublishResponse(
         share_token=token,
         fill_url=f"/fill/{token}",
-        published_at=datetime.now().isoformat(),
+        published_at=pub_at,
         response_count=len(response_store.get(session_id, []))
     )
 
@@ -1695,7 +2013,7 @@ async def get_publish_status(
         return PublishResponse(
             share_token=token,
             fill_url=f"/fill/{token}",
-            published_at=datetime.now().isoformat(),
+            published_at=session.published_at or session.updated_at or datetime.now().isoformat(),
             response_count=len(response_store.get(session_id, []))
         )
     return {"published": False}
@@ -1708,27 +2026,29 @@ async def unpublish_form(
 ):
     """Unpublish a form. Protected by project password or auth."""
     session = check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
-    if session_id in published_forms:
-        token = published_forms.pop(session_id)
-        publish_store.pop(token, None)
-        _save_persist("published_forms")
-        _save_persist("publish_store")
+    async with _state_lock:
+        if session_id in published_forms:
+            token = published_forms.pop(session_id)
+            publish_store.pop(token, None)
+            session.published_at = None
+            _save_persist("published_forms")
+            _save_persist("publish_store")
+            _save_session(session_id)
     return {"success": True, "published": False}
 
 @app.get("/fill/{token}")
 async def fill_form_page(token: str):
-    """Serve fill-mode HTML page."""
-    frontend_path = Path(__file__).parent.parent / "frontend" / "index.html"
-    if not frontend_path.exists():
-        raise HTTPException(status_code=404, detail="Page not found")
+    """Serve fill-mode HTML page (GA stripped so secret share tokens are never sent to GA)."""
     if token not in publish_store:
         raise HTTPException(status_code=404, detail="Form not found or has been unpublished")
-    html = frontend_path.read_text(encoding='utf-8')
-    # Inject fill token and CSS to hide other sections, show fill mode
-    head_script = f'<script>window.FILL_TOKEN={json.dumps(token)};</script>'
-    head_style = '<style>#projects-section{display:none!important}#editor{display:none!important}#fill-mode{display:block!important}#fill-banner{display:block!important}</style>'
-    html = html.replace("</head>", f"{head_script}{head_style}</head>")
-    return HTMLResponse(content=html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
+    resp = _serve_frontend(
+        f'<script>window.FILL_TOKEN={json.dumps(token)};</script>',
+        '<style>#projects-section{display:none!important}#editor{display:none!important}#fill-mode{display:block!important}#fill-banner{display:block!important}</style>',
+        strip_analytics=True,
+    )
+    if resp is None:
+        raise HTTPException(status_code=404, detail="Page not found")
+    return resp
 
 @app.get("/api/fill/{token}/data")
 @limiter.limit("30/minute")
@@ -1755,65 +2075,89 @@ async def submit_fill(token: str, request: Request, payload: SubmitRequest):
     if token not in publish_store:
         raise HTTPException(status_code=404, detail="Form not found or has been unpublished")
     session_id = publish_store[token]
-    if session_id in sessions:
-        payload.data = _enforce_template_locks(_template(sessions[session_id]), payload.data)
-
-    respondent_email = payload.email.strip() if payload.email else ""
-    password_hash = ""
+    if session_id not in sessions:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _validate_table_data(payload.data)
     if payload.password:
-        password_hash = await run_in_threadpool(_hash_password, payload.password)
+        _validate_password_bytes(payload.password)
 
-    # 尋找是否已有同一個 Email 的填寫記錄 (自動覆蓋修正)
-    existing_resp = None
-    if session_id in response_store and respondent_email:
+    payload.data = _enforce_template_locks(_template(sessions[session_id]), payload.data)
+
+    respondent_email = payload.email.strip().lower() if payload.email else ""
+    lock_key = f"fill:{session_id}:{respondent_email}" if respondent_email else ""
+
+    # Pre-check existing respondent password before hashing new password
+    existing_hash = None
+    if respondent_email and session_id in response_store:
         for r in response_store[session_id]:
-            if r.get("email") == respondent_email:
-                existing_resp = r
+            if (r.get("email") or "").strip().lower() == respondent_email:
+                existing_hash = r.get("password_hash") or ""
                 break
 
-    if existing_resp:
-        # 如果已經填過，必須校驗密碼（當初未設密碼者可直接覆蓋）
-        if existing_resp.get("password_hash") and \
-           (not payload.password or not await run_in_threadpool(_verify_password, payload.password, existing_resp["password_hash"])):
+    if existing_hash:
+        _check_pwd_lockout(lock_key)
+        if not payload.password or not await run_in_threadpool(_verify_password, payload.password, existing_hash):
+            _record_pwd_failure(lock_key)
             raise HTTPException(
                 status_code=403,
                 detail="此 Email 已有填表紀錄。如欲修改，請輸入您當初設定的填表密碼。"
             )
+        _pwd_failures.pop(lock_key, None)
 
-        # 密碼正確，直接覆蓋修正該項目
-        existing_resp["data"] = payload.data
-        existing_resp["respondent"] = payload.respondent or ""
-        existing_resp["modified"] = True
-        existing_resp["modified_at"] = datetime.now().isoformat()
-        if password_hash and not existing_resp.get("password_hash"):
-            # first password set on edit — store it so load-response works later
-            existing_resp["password_hash"] = password_hash
-        _save_persist("response_store")
+    password_hash = ""
+    if payload.password and not existing_hash:
+        password_hash = await run_in_threadpool(_hash_password, payload.password)
 
-        return {
-            "success": True,
-            "response_id": existing_resp["id"],
-            "message": "修正成功",
-            "modified": True,
-            "submitted_at": existing_resp["modified_at"]
+    async with _state_lock:
+        # Re-verify form is still published and session still exists after await
+        if token not in publish_store or publish_store[token] != session_id or session_id not in sessions:
+            raise HTTPException(status_code=404, detail="Form not found or has been unpublished")
+
+        existing_resp = None
+        if respondent_email and session_id in response_store:
+            for r in response_store[session_id]:
+                if (r.get("email") or "").strip().lower() == respondent_email:
+                    existing_resp = r
+                    break
+
+        if existing_resp:
+            if existing_resp.get("password_hash") and not existing_hash:
+                # Concurrent submission attached a password while we were hashing
+                raise HTTPException(
+                    status_code=403,
+                    detail="此 Email 已有填表紀錄。如欲修改，請輸入您當初設定的填表密碼。"
+                )
+            existing_resp["data"] = payload.data
+            existing_resp["respondent"] = payload.respondent or ""
+            existing_resp["email"] = respondent_email
+            existing_resp["modified"] = True
+            existing_resp["modified_at"] = datetime.now().isoformat()
+            if password_hash and not existing_resp.get("password_hash"):
+                existing_resp["password_hash"] = password_hash
+            _save_persist("response_store")
+
+            return {
+                "success": True,
+                "response_id": existing_resp["id"],
+                "message": "修正成功",
+                "modified": True,
+                "submitted_at": existing_resp["modified_at"]
+            }
+
+        existing_resp_ids = {r.get("id") for r in response_store.get(session_id, [])}
+        resp = {
+            "id": _new_id(existing_resp_ids),
+            "session_id": session_id,
+            "data": payload.data,
+            "respondent": payload.respondent or "",
+            "email": respondent_email,
+            "password_hash": password_hash,
+            "submitted_at": datetime.now().isoformat(),
+            "modified": False,
+            "modified_at": None
         }
-
-    # 全新提交
-    resp = {
-        "id": str(uuid.uuid4())[:8],
-        "session_id": session_id,
-        "data": payload.data,
-        "respondent": payload.respondent or "",
-        "email": respondent_email,
-        "password_hash": password_hash,
-        "submitted_at": datetime.now().isoformat(),
-        "modified": False,
-        "modified_at": None
-    }
-    if session_id not in response_store:
-        response_store[session_id] = []
-    response_store[session_id].append(resp)
-    _save_persist("response_store")
+        response_store.setdefault(session_id, []).append(resp)
+        _save_persist("response_store")
 
     return {
         "success": True,
@@ -1830,20 +2174,27 @@ async def load_filler_response(token: str, request: Request, payload: LoadRespon
     if token not in publish_store:
         raise HTTPException(status_code=404, detail="Form not found")
     session_id = publish_store[token]
+    email_lower = payload.email.strip().lower()
+    lock_key = f"fill:{session_id}:{email_lower}"
+    _check_pwd_lockout(lock_key)
 
     responses = response_store.get(session_id, [])
     for r in responses:
-        if r.get("email") == payload.email.strip():
+        if (r.get("email") or "").strip().lower() == email_lower:
             if await run_in_threadpool(_verify_password, payload.password, r.get("password_hash", "")):
+                _pwd_failures.pop(lock_key, None)
                 return {
                     "success": True,
                     "respondent": r.get("respondent", ""),
                     "data": r.get("data", [])
                 }
-            else:
-                raise HTTPException(status_code=403, detail="密碼錯誤，無法載入資料")
+            _record_pwd_failure(lock_key)
+            raise HTTPException(status_code=403, detail="Email 或密碼錯誤，無法載入資料")
 
-    raise HTTPException(status_code=404, detail="找不到此 Email 的填表紀錄")
+    # Run dummy bcrypt verify to reduce timing discrepancy on nonexistent emails
+    await run_in_threadpool(_verify_password, payload.password, _DUMMY_BCRYPT_HASH)
+    _record_pwd_failure(lock_key)
+    raise HTTPException(status_code=403, detail="Email 或密碼錯誤，無法載入資料")
 
 @app.get("/api/sessions/{session_id}/responses")
 async def list_responses(
@@ -1933,12 +2284,15 @@ async def export_responses_csv(
 
     # Build CSV: headers from original data row 0, then each response
     sess_data = session.current_data or session.original_json
-    headers = [c.get("value", "") for c in (sess_data[0] if sess_data else [])]
+    headers = [c.get("value", "") if isinstance(c, dict) else "" for c in (sess_data[0] if sess_data else [])]
 
     def _csv_safe(v):
-        # Prevent CSV/formula injection when opened in Excel
+        # Prevent CSV/formula injection when opened in Excel (including leading whitespace/control chars)
         s = "" if v is None else str(v)
-        return "'" + s if s[:1] in ("=", "+", "-", "@") else s
+        stripped = s.lstrip(" \t\r\n")
+        if s[:1] in ("\t", "\r", "\n") or stripped[:1] in ("=", "+", "-", "@"):
+            return "'" + s
+        return s
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -1949,13 +2303,14 @@ async def export_responses_csv(
         # 排除 row_data[0]（標題列），匯出所有填寫的數據列
         for ri in range(1, len(row_data)):
             row = row_data[ri]
-            vals = [_csv_safe(c.get("value", "")) for c in row]
-            writer.writerow([r["submitted_at"], r["respondent"]] + vals)
+            vals = [_csv_safe(c.get("value", "") if isinstance(c, dict) else "") for c in row]
+            writer.writerow([_csv_safe(r.get("submitted_at", "")), _csv_safe(r.get("respondent", ""))] + vals)
 
-    csv_content = output.getvalue()
+    # Prepend UTF-8 BOM so Excel on Windows displays Chinese characters cleanly
+    csv_bytes = ("\ufeff" + output.getvalue()).encode("utf-8")
     return Response(
-        content=csv_content,
-        media_type="text/csv",
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename=responses_{session_id}.csv"}
     )
 
@@ -1974,6 +2329,32 @@ async def parse_xlsx_only(
     return await _parse_upload(file, sheet_index, header_row)
 
 
+def _matches_exported_header(file_path: str, expected_headers: list[str]) -> bool:
+    """Return True if file_path's first sheet row 1 matches the collapsed template header."""
+    if not expected_headers:
+        return False
+    import openpyxl
+    wb = None
+    try:
+        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+        if not wb.worksheets:
+            return False
+        ws = wb.worksheets[0]
+        first_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), None)
+        if not first_row:
+            return False
+        actual = [str(v).strip() if v is not None else "" for v in first_row[:len(expected_headers)]]
+        return len(actual) == len(expected_headers) and actual == expected_headers
+    except Exception:
+        return False
+    finally:
+        if wb:
+            try:
+                wb.close()
+            except Exception:
+                pass
+
+
 @app.post("/api/fill/{token}/parse-xlsx")
 @limiter.limit("10/minute")
 async def fill_parse_xlsx(
@@ -1983,41 +2364,203 @@ async def fill_parse_xlsx(
 ):
     """Parse an XLSX for anonymous respondents of a published form (fill-mode 匯入 Excel).
 
-    Uses the project's own sheet/header settings so a filled copy of the template lines up.
+    Uses the project's own sheet/header settings so a filled copy of the template lines up,
+    and auto-detects exported single-header workbooks so export → edit → re-import round-trips cleanly.
     """
     session = sessions.get(publish_store.get(token, ""))
     if session is None:
         raise HTTPException(status_code=404, detail="Form not found or has been unpublished")
     meta = session.metadata or {}
     hdr = meta.get("header_rows")
-    return await _parse_upload(file, meta.get("sheet_index"), hdr[0] if hdr else 0)
+    tpl = _template(session)
+    expected_headers = [
+        str(c.get("value", "")).strip() if isinstance(c, dict) else ""
+        for c in (tpl[0] if tpl else [])
+    ]
+    return await _parse_upload(
+        file,
+        meta.get("sheet_index"),
+        hdr[0] if hdr else 0,
+        expected_headers=expected_headers,
+    )
 
 
-async def _parse_upload(file: UploadFile, sheet_index: Optional[int], header_row: Optional[int] = None):
+async def _parse_upload(
+    file: UploadFile,
+    sheet_index: Optional[int],
+    header_row: Optional[int] = None,
+    *,
+    expected_headers: Optional[list[str]] = None,
+):
     """Shared by parse-xlsx endpoints: size-check, parse to table JSON, never keep the file."""
-    if not file.filename or not file.filename.endswith(('.xlsx', '.xls')):
+    if not file.filename or not file.filename.lower().endswith('.xlsx'):
         raise HTTPException(status_code=400, detail="Only .xlsx files are supported")
-    contents = await file.read()
-    if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"File too large. Maximum {MAX_UPLOAD_BYTES // (1024*1024)}MB allowed.")
+    contents = await _read_upload_bounded(file, MAX_UPLOAD_BYTES)
 
     temp_id = str(uuid.uuid4())[:8]
     temp_path = UPLOAD_DIR / f"temp_{temp_id}_{Path(file.filename).name}"
     try:
         temp_path.write_bytes(contents)
 
-        result = process_xlsx(str(temp_path), sheet_index, mode='table', header_row=header_row)
+        eff_sheet = sheet_index
+        eff_header = header_row
+        # Round-trip support: exported XLSX has 1 sheet with combined header on row 1
+        if expected_headers and eff_header and eff_header > 1:
+            if await run_in_threadpool(_matches_exported_header, str(temp_path), expected_headers):
+                eff_sheet = 0
+                eff_header = 1
+
+        result = await run_in_threadpool(process_xlsx, str(temp_path), eff_sheet, 'table', eff_header)
         return {
             "success": True,
             "json": result['json'],
             "metadata": result['metadata']
         }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error("Error parsing XLSX (%s): %s", temp_id, e, exc_info=True)
         raise HTTPException(status_code=500, detail="無法解析此 XLSX 檔案")
     finally:
         if temp_path.exists():
-            temp_path.unlink()
+            temp_path.unlink(missing_ok=True)
+
+
+_PLAIN_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+
+
+def _xlsx_safe_value(val):
+    """Coerce cell value to a safe scalar and neutralize Excel formula injection."""
+    if val is None or isinstance(val, (int, float, bool)):
+        return val, False
+    s = str(val)
+    stripped = s.lstrip(" \t\r\n")
+    if s[:1] in ("\t", "\r", "\n"):
+        return "'" + s, True
+    if stripped[:1] in ("=", "+", "-", "@") and not _PLAIN_NUM_RE.fullmatch(stripped):
+        return "'" + s, True
+    return s, False
+
+
+def _build_export_xlsx(name: str, rows_data: list) -> bytes:
+    """Build XLSX bytes in a worker thread with strict bounds, formula safety, and 2-pass merges."""
+    import openpyxl
+    from openpyxl.styles import PatternFill, Font, Alignment
+
+    wb = openpyxl.Workbook()
+    try:
+        default_sheet = wb.active
+        wb.remove(default_sheet)
+
+        sheet_title = name.replace(".xlsx", "").replace(".xls", "").strip("' ")[:30]
+        for char in ['\\', '/', '?', '*', ':', '[', ']']:
+            sheet_title = sheet_title.replace(char, "_")
+        sheet_title = sheet_title.strip("'")
+        if not sheet_title.strip():
+            sheet_title = "Sheet1"
+
+        ws = wb.create_sheet(title=sheet_title)
+
+        merged_budget = MAX_EXPORT_MERGED_CELLS
+        pending_merges = []       # [(r1, c1, r2, c2)]
+        occupied_merges = set()   # track merged coordinates to skip overlapping ranges
+        col_widths: dict[int, int] = {}
+        written_cells = 0
+
+        # Pass 1: write values and styles (skip covered _skip cells)
+        for row_idx, row in enumerate(rows_data):
+            if not isinstance(row, list):
+                continue
+            for col_idx, c in enumerate(row):
+                if not isinstance(c, dict) or c.get('_skip'):
+                    continue
+                written_cells += 1
+                if written_cells > MAX_EXPORT_CELLS:
+                    raise ValueError(f"匯出儲存格總數超過上限（{MAX_EXPORT_CELLS}）")
+
+                r_idx = c.get('row') if c.get('row') is not None else (row_idx + 1)
+                c_idx = c.get('col') if c.get('col') is not None else (col_idx + 1)
+                try:
+                    r_idx, c_idx = int(r_idx), int(c_idx)
+                except (TypeError, ValueError):
+                    continue
+                if not (1 <= r_idx <= MAX_EXPORT_ROWS and 1 <= c_idx <= MAX_EXPORT_COLS):
+                    continue
+
+                raw_val = c.get('value', '')
+                safe_val, force_text = _xlsx_safe_value(raw_val)
+                cell = ws.cell(row=r_idx, column=c_idx, value=safe_val)
+                if force_text:
+                    cell.data_type = 's'
+
+                # Track autofit width incrementally (avoids O(max_row * max_col) ws.columns blowup)
+                val_str = str(safe_val or '')
+                if val_str:
+                    line_lens = [sum(2 if ord(ch) > 256 else 1 for ch in line) for line in val_str.split('\n')]
+                    cur_max = max(line_lens) if line_lens else 0
+                    if cur_max > col_widths.get(c_idx, 0):
+                        col_widths[c_idx] = cur_max
+
+                # Styles
+                font_kwargs = {}
+                if c.get('bold'):
+                    font_kwargs['bold'] = True
+                if c.get('italic'):
+                    font_kwargs['italic'] = True
+                color = c.get('color')
+                if isinstance(color, str) and color:
+                    hex_color = color.replace('#', '').strip()
+                    if re.fullmatch(r'[0-9A-Fa-f]{6}', hex_color):
+                        font_kwargs['color'] = "FF" + hex_color.upper()
+                    elif re.fullmatch(r'[0-9A-Fa-f]{8}', hex_color):
+                        font_kwargs['color'] = hex_color.upper()
+                if font_kwargs:
+                    cell.font = Font(**font_kwargs)
+
+                bg = c.get('bg')
+                if isinstance(bg, str) and bg:
+                    hex_bg = bg.replace('#', '').strip()
+                    if re.fullmatch(r'[0-9A-Fa-f]{6}', hex_bg):
+                        hex_bg = "FF" + hex_bg.upper()
+                    elif re.fullmatch(r'[0-9A-Fa-f]{8}', hex_bg):
+                        hex_bg = hex_bg.upper()
+                    else:
+                        hex_bg = None
+                    if hex_bg:
+                        cell.fill = PatternFill(start_color=hex_bg, end_color=hex_bg, fill_type="solid")
+
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+                # Collect valid, non-overlapping merge ranges for pass 2
+                try:
+                    rowspan = int(c.get('rowspan') or 1)
+                    colspan = int(c.get('colspan') or 1)
+                except (TypeError, ValueError):
+                    rowspan = colspan = 1
+                rowspan = max(1, min(rowspan, MAX_EXPORT_SPAN, MAX_EXPORT_ROWS - r_idx + 1))
+                colspan = max(1, min(colspan, MAX_EXPORT_SPAN, MAX_EXPORT_COLS - c_idx + 1))
+                if (rowspan > 1 or colspan > 1) and rowspan * colspan <= merged_budget:
+                    r2, c2 = r_idx + rowspan - 1, c_idx + colspan - 1
+                    coords = [(rr, cc) for rr in range(r_idx, r2 + 1) for cc in range(c_idx, c2 + 1)]
+                    if not any(pt in occupied_merges for pt in coords):
+                        occupied_merges.update(coords)
+                        merged_budget -= rowspan * colspan
+                        pending_merges.append((r_idx, c_idx, r2, c2))
+
+        # Pass 2: apply merges after all cell values/styles are written
+        for r1, c1, r2, c2 in pending_merges:
+            ws.merge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=c2)
+
+        # Autofit only populated columns, capped to Excel's 255 char width limit
+        for c_idx, max_len in col_widths.items():
+            col_letter = openpyxl.utils.get_column_letter(c_idx)
+            ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 255)
+
+        file_stream = io.BytesIO()
+        wb.save(file_stream)
+        return file_stream.getvalue()
+    finally:
+        wb.close()
 
 
 @app.post("/api/export-xlsx")
@@ -2029,114 +2572,18 @@ async def export_xlsx_api(
     """Generate and return an XLSX file from the budget table JSON data.
 
     Intentionally unauthenticated: anonymous fill-mode users download their
-    XLSX backup here. Rate limit + index clamp below guard against abuse.
+    XLSX backup here. Rate limit + strict coordinate/cell clamps guard against abuse.
     """
     try:
-        import openpyxl
-        from openpyxl.styles import PatternFill, Font, Alignment
-        
-        wb = openpyxl.Workbook()
-        default_sheet = wb.active
-        wb.remove(default_sheet)
-        
-        # Limit sheet title length to 30 characters (Excel limit is 31)
-        sheet_title = payload.name.replace(".xlsx", "").replace(".xls", "")[:30]
-        # Excel sheet name cannot contain chars like: \ / ? * : [ ]
-        for char in ['\\', '/', '?', '*', ':', '[', ']']:
-            sheet_title = sheet_title.replace(char, "_")
-        if not sheet_title.strip():
-            sheet_title = "Sheet1"
-            
-        ws = wb.create_sheet(title=sheet_title)
-        
-        merged_budget = MAX_EXPORT_MERGED_CELLS
-        # First write values and styles
-        for row_idx, row in enumerate(payload.data):
-            if not isinstance(row, list):
-                continue
-            for col_idx, c in enumerate(row):
-                if not isinstance(c, dict):
-                    continue
-                r_idx = c.get('row') if c.get('row') is not None else (row_idx + 1)
-                c_idx = c.get('col') if c.get('col') is not None else (col_idx + 1)
-                # Clamp client-supplied indices to Excel limits to avoid memory-DoS
-                try:
-                    r_idx, c_idx = int(r_idx), int(c_idx)
-                except (TypeError, ValueError):
-                    continue
-                if not (1 <= r_idx <= 1048576 and 1 <= c_idx <= 16384):
-                    continue
-                val = c.get('value', '')
-                    
-                cell = ws.cell(row=r_idx, column=c_idx, value=val)
-                
-                # Styles
-                font_kwargs = {}
-                if c.get('bold'):
-                    font_kwargs['bold'] = True
-                if c.get('italic'):
-                    font_kwargs['italic'] = True
-                color = c.get('color')
-                if color:
-                    hex_color = color.replace('#', '').strip()
-                    if re.fullmatch(r'[0-9A-Fa-f]{6}', hex_color):
-                        font_kwargs['color'] = "FF" + hex_color.upper()
-                    elif re.fullmatch(r'[0-9A-Fa-f]{8}', hex_color):
-                        font_kwargs['color'] = hex_color.upper()
-                if font_kwargs:
-                    cell.font = Font(**font_kwargs)
-
-                bg = c.get('bg')
-                if bg:
-                    hex_bg = bg.replace('#', '').strip()
-                    if re.fullmatch(r'[0-9A-Fa-f]{6}', hex_bg):
-                        hex_bg = "FF" + hex_bg.upper()
-                    elif re.fullmatch(r'[0-9A-Fa-f]{8}', hex_bg):
-                        hex_bg = hex_bg.upper()
-                    else:
-                        hex_bg = None
-                    if hex_bg:
-                        cell.fill = PatternFill(start_color=hex_bg, end_color=hex_bg, fill_type="solid")
-                
-                cell.alignment = Alignment(vertical="center", wrap_text=True)
-
-                # Merge cells
-                # Clamp spans too: openpyxl allocates one MergedCell per merged cell
-                try:
-                    rowspan = int(c.get('rowspan') or 1)
-                    colspan = int(c.get('colspan') or 1)
-                except (TypeError, ValueError):
-                    rowspan = colspan = 1
-                rowspan = max(1, min(rowspan, MAX_EXPORT_SPAN, 1048576 - r_idx + 1))
-                colspan = max(1, min(colspan, MAX_EXPORT_SPAN, 16384 - c_idx + 1))
-                if (rowspan > 1 or colspan > 1) and rowspan * colspan <= merged_budget:
-                    merged_budget -= rowspan * colspan
-                    ws.merge_cells(
-                        start_row=r_idx,
-                        start_column=c_idx,
-                        end_row=r_idx + rowspan - 1,
-                        end_column=c_idx + colspan - 1
-                    )
-        
-        # Autofit column widths
-        for col in ws.columns:
-            max_len = 0
-            for cell in col:
-                val_str = str(cell.value or '')
-                if val_str:
-                    line_lens = [sum(2 if ord(char) > 256 else 1 for char in line) for line in val_str.split('\n')]
-                    max_len = max(max_len, max(line_lens))
-            col_letter = openpyxl.utils.get_column_letter(col[0].column)
-            ws.column_dimensions[col_letter].width = max(max_len + 3, 10)
-
-        file_stream = io.BytesIO()
-        wb.save(file_stream)
-        file_stream.seek(0)
-        
+        xlsx_bytes = await run_in_threadpool(_build_export_xlsx, payload.name, payload.data)
+        encoded_name = quote(f"{payload.name.replace('.xlsx', '')}.xlsx")
         return Response(
-            content=file_stream.getvalue(),
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename=\"export.xlsx\"; filename*=UTF-8''{encoded_name}"}
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error("Error generating XLSX: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail="產生 Excel 檔案失敗")

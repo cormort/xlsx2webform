@@ -377,7 +377,7 @@
         <span class="resp-stats" id="resp-stats" style="margin-left:auto"></span>
     </div>
     <div class="table-wrap">
-        <div class="scroll" id="resp-scroll" style="max-height:calc(100vh - 200px)">
+        <div class="scroll" id="resp-scroll">
             <div id="responses-container"><p style="padding:24px;color:#94a3b8;text-align:center">載入中⋯</p></div>
         </div>
     </div>
@@ -395,9 +395,9 @@
     <div id="fill-submit-area" class="submit-bar" style="flex-wrap:wrap;row-gap:var(--sp-3)">
         <div class="flex justify-between w-full mb-2" style="flex-basis:100%">
             <span class="text-sm fw-6" style="color:var(--text-soft)">填表人身分（若日後需修正，請務必填寫 Email 與密碼）</span>
-            <a href="javascript:void(0)" id="link-fill-load-old" class="text-sm" style="color:var(--accent);text-decoration:none">🔍 載入我之前填過的資料</a>
+            <button type="button" id="link-fill-load-old" class="text-sm" style="color:var(--accent);background:none;border:none;cursor:pointer;padding:0;font-family:inherit">🔍 載入我之前填過的資料</button>
         </div>
-        <div class="flex gap-2 flex-1 flex-wrap" style="min-width:300px">
+        <div class="flex gap-2 flex-1 flex-wrap" style="min-width:0">
             <input id="fill-respondent" placeholder="你的姓名（選填）" class="field-inline" style="max-width:130px">
             <input id="fill-email" type="email" placeholder="你的 Email（修正用）" class="field-inline" style="flex:1;min-width:180px">
             <input id="fill-password" type="password" placeholder="設定填表密碼（修正用）" class="field-inline" style="flex:1;min-width:150px">
@@ -412,7 +412,7 @@
             <button class="btn btn-outline" id="btn-fill-reset">重填</button>
         </div>
     </div>
-    <input type="file" id="fill-file-input" hidden accept=".xlsx,.xls">
+    <input type="file" id="fill-file-input" hidden accept=".xlsx">
     <div id="fill-success" class="submit-msg" style="display:none">
         <div class="flex items-center justify-center" style="width:64px;height:64px;margin:0 auto 16px;background:var(--success-soft);border-radius:50%">
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--success)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
@@ -425,13 +425,13 @@
 
 </main>
 
-<div id="toast" class="toast"><span id="toast-msg"></span></div>
+<div id="toast" class="toast" role="status" aria-live="polite"><span id="toast-msg"></span></div>
 <input type="file" id="json-import" hidden accept=".json">
 
 <!-- Publish dialog -->
-<div class="modal-overlay" id="publish-dialog">
+<div class="modal-overlay" id="publish-dialog" role="dialog" aria-modal="true" aria-labelledby="publish-title">
     <div class="modal-box">
-        <button class="close" id="close-publish">&times;</button>
+        <button class="close" id="close-publish" aria-label="關閉">&times;</button>
         <h2 id="publish-title">發布表單</h2>
         <div id="publish-step1">
             <p style="font-size:var(--fs-base);color:var(--text-soft);margin-bottom:14px">點擊下方按鈕產生分享連結，填表人即可在連結中填寫資料。</p>

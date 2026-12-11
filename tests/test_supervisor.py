@@ -4,28 +4,13 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-import pytest
 from fastapi.testclient import TestClient
 import backend.main as main
 from backend.main import app, sessions, SessionData
 
-main.ADMIN_PASSWORD = "testpw"
 c = TestClient(app)
 EXEC = ("special", "03")      # 行政院主管 — 行政院國家發展基金
 MOI = ("special", "08")       # 內政部主管 — 營建建設基金
-
-
-@pytest.fixture(autouse=True)
-def _isolate(monkeypatch, tmp_path):
-    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(main, "PERSIST_FILES", {k: tmp_path / v.name for k, v in main.PERSIST_FILES.items()})
-    app.state.limiter.enabled = False
-    yield
-    for sid in [s for s in sessions if s.startswith("sup")]:
-        sessions.pop(sid); main.response_store.pop(sid, None)
-    for em in list(main.users):
-        if em.startswith("sup_"):
-            main.users.pop(em)
 
 
 def _h(t):
