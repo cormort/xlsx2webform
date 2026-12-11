@@ -737,7 +737,7 @@ function _csvSafe(x) {
     if (/^[\t\r\n]/.test(s) || /^[=+\-@]/.test(trimmed)) return "'" + s;
     return s;
 }
-function exportConsolCSV() {
+function exportConsolCSV(asXlsx) {
     if (!_consolData || !_consolData.groups.length) { toast('無資料可匯出', 1); return; }
     let maxValCols = 0;
     let sampleHeader = [];
@@ -754,6 +754,15 @@ function exportConsolCSV() {
         out.push([g.supervisor_code, g.supervisor_name, a.agency, f.fund_code, f.fund_name,
                   f.matched ? '是' : '否', row.respondent, row.submitted_at, row.fund_raw, ...vals]);
     }))));
+    if (asXlsx) {
+        // value columns (after the 9 fixed ones) become numbers when they look numeric; codes stay text
+        const cells = out.map((r, ri) => r.map((v, ci) => {
+            const s = String(v ?? '');
+            return { value: ri > 0 && ci >= 9 && s.trim() !== '' && isFinite(s) ? Number(s) : s };
+        }));
+        downloadXlsxFile('總彙整', cells, '總彙整.xlsx');
+        return;
+    }
     const csv = out.map(r => r.map(x => `"${_csvSafe(x).replace(/"/g, '""')}"`).join(',')).join('\r\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -1270,7 +1279,8 @@ function initProjectsPage(){
 
     // Consolidation controls
     document.getElementById('btn-consol-refresh')?.addEventListener('click', loadConsolidate);
-    document.getElementById('btn-consol-export')?.addEventListener('click', exportConsolCSV);
+    document.getElementById('btn-consol-export')?.addEventListener('click', () => exportConsolCSV(false));
+    document.getElementById('btn-consol-export-xlsx')?.addEventListener('click', () => exportConsolCSV(true));
 
     // Audit-log controls
     document.getElementById('btn-audit-refresh')?.addEventListener('click', loadAudit);
@@ -1509,6 +1519,7 @@ function renderProjects(){
             <div class="actions">
                 ${copyBtn}
                 ${viewRespBtn}
+                ${ro ? '' : `<button class="icon-btn" onclick="duplicateProject(${jsArg(p.id)})" title="複製為新期調查（保留表格、公式、鎖定格與基金欄，不含回應）" style="font-size:var(--fs-sm)">&#8634;</button>`}
                 ${ro ? '' : `<button class="icon-btn" onclick="saveAsTemplate(${jsArg(p.id)})" title="存為範本" style="font-size:var(--fs-sm)">T</button>`}
                 <button class="btn btn-primary" onclick="location.href='/editor/'+encodeURIComponent(${jsArg(p.id)})" style="font-size:var(--fs-sm)">${ro ? '檢視' : '編輯'}</button>
                 ${ro ? '' : `<button class="icon-btn danger" onclick="deleteProject(${jsArg(p.id)})" title="刪除">&times;</button>`}
@@ -1613,7 +1624,8 @@ function renderFundCoverage(){
     const missing = allFlat.filter(f=>!f.uploaded);
     const uploaded = allFlat.filter(f=>f.uploaded);
     if(missing.length){
-        h+=`<div class="mb-3"><div style="font-size:13px;font-weight:600;color:var(--danger);margin-bottom:6px">❌ 未繳交（${missing.length}）</div>`;
+        h+=`<div class="mb-3"><div style="font-size:13px;font-weight:600;color:var(--danger);margin-bottom:6px">❌ 未繳交（${missing.length}）
+            <button class="btn btn-outline" style="padding:2px 10px;font-size:12px;margin-left:8px" onclick="copyReminder()">複製催繳訊息</button></div>`;
         h+=`<div class="flex flex-wrap" style="gap:4px">`;
         for(const f of missing) h+=_coverageTag(f, f.isSub);
         h+=`</div></div>`;
@@ -1626,6 +1638,18 @@ function renderFundCoverage(){
     }
     content.innerHTML=h;
     panel.style.display='block';
+}
+
+// Reminder text: missing funds of the selected domain + fill links of published projects in view
+function copyReminder(){
+    const dd=fundCoverageData?.[document.getElementById('fund-coverage-domain').value];
+    if(!dd)return;
+    const missing=dd.funds.flatMap(f=>[f,...(f.children||[])]).filter(f=>!f.uploaded).map(f=>f.name);
+    const links=allProjects.filter(p=>p.published&&p.share_token)
+        .map(p=>`${p.name}：${location.origin}/fill/${p.share_token}`);
+    const text=[`【填報提醒】${dd.label}尚有 ${missing.length} 個基金未繳交：`,...missing.map(n=>`・${n}`),'',
+        ...(links.length?['填報連結：',...links,'']:[]),'請儘速完成填報，謝謝。'].join('\n');
+    navigator.clipboard.writeText(text).then(()=>toast(`已複製催繳訊息（${missing.length} 個基金）`),()=>prompt('複製以下催繳訊息：',text));
 }
 
 async function batchPublish(){
@@ -1667,6 +1691,18 @@ function projHeaders(id){
     const pwd=sessionStorage.getItem('project_password_'+id);
     if(pwd) h['X-Project-Password']=pwd;
     return h;
+}
+
+async function duplicateProject(id){
+    if(!confirm('以此專案開新一期調查？\n會保留表格、公式、鎖定格與基金欄設定，不含上期回應，且為未發布狀態。'))return;
+    try{
+        const r=await fetch(`/api/sessions/${encodeURIComponent(id)}/duplicate`,{method:'POST',headers:projHeaders(id)});
+        const res=await r.json();
+        if(!r.ok)throw new Error(res.detail||'複製失敗');
+        const pwd=sessionStorage.getItem('project_password_'+id);
+        if(pwd)sessionStorage.setItem('project_password_'+res.session_id,pwd);
+        location.href=`/editor/${encodeURIComponent(res.session_id)}`;
+    }catch(e){toast(e.message,1)}
 }
 
 async function deleteProject(id){

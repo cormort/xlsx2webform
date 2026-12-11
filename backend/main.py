@@ -13,6 +13,7 @@ import uuid
 import json
 import hmac
 import asyncio
+import shutil
 import secrets
 import hashlib
 import logging
@@ -1783,6 +1784,32 @@ async def reparse_session(
         session.updated_at = datetime.now().isoformat()
         _save_session(session_id)
     return {"success": True, "json": result['json'], "metadata": result['metadata'], "fund_col": session.fund_col}
+
+
+@app.post("/api/sessions/{session_id}/duplicate")
+async def duplicate_session(
+    session_id: str,
+    x_project_password: Optional[str] = Header(None, alias="X-Project-Password"),
+    x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")
+):
+    """Start a new period from a project: same table/formulas/locks/fund column, no responses, unpublished."""
+    src = check_session_auth(session_id, x_project_password, None, x_admin_token, write=True)
+    auth = get_current_auth_optional(x_admin_token)
+    async with _state_lock:
+        new_id = _new_id(sessions)
+        now_iso = datetime.now().isoformat()
+        copy = src.model_copy(deep=True, update={
+            "id": new_id, "name": f"{src.name}（新期）", "created_at": now_iso, "updated_at": now_iso,
+            "published_at": None,
+            # a collaborator who unlocked with the password becomes owner of the copy
+            "email": auth["email"] if auth["role"] == "user" else src.email,
+        })
+        sessions[new_id] = copy
+        _save_session(new_id)
+    # keep the original Excel so 重新解析 still works on the copy
+    for f in UPLOAD_DIR.glob(f"{session_id}_*"):
+        shutil.copyfile(f, UPLOAD_DIR / f"{new_id}_{f.name.removeprefix(session_id + '_')}")
+    return {"success": True, "session_id": new_id}
 
 
 @app.delete("/api/sessions/{session_id}")
