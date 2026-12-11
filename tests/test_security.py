@@ -64,18 +64,18 @@ def test_fill_data_does_not_leak_session_id_and_submit_validates_shape():
     assert c.post(f"/api/fill/{token}/submit", json={"data": [1, "x"]}).status_code == 422
     assert c.post(f"/api/fill/{token}/submit", json={"data": [[1]]}).status_code == 422
     # numeric cell values no longer crash consolidation
-    ok = {"data": [[{"value": "基金名稱"}], [{"value": 123}]], "email": "f@x.com"}
+    ok = {"data": [[{"value": "基金名稱"}], [{"value": 123}]], "email": "f@x.com", "password": "p"}
     assert c.post(f"/api/fill/{token}/submit", json=ok).status_code == 200
     assert c.get("/api/consolidate", headers=_h(atok)).status_code == 200
     assert c.get("/api/sessions/sec3/responses/export/csv", headers=_h(atok)).status_code == 200
 
 
-def test_password_set_on_edit_is_stored():
+def test_password_set_on_first_submit_is_stored():
     atok = _admin()
     _session("sec4")
     token = c.post("/api/sessions/sec4/publish", headers=_h(atok)).json()["share_token"]
     row = {"data": [[{"value": "h"}]], "email": "f@x.com"}
-    assert c.post(f"/api/fill/{token}/submit", json=row).status_code == 200
+    assert c.post(f"/api/fill/{token}/submit", json=row).status_code == 400   # Email without password refused
     assert c.post(f"/api/fill/{token}/submit", json={**row, "password": "p"}).status_code == 200
     assert c.post(f"/api/fill/{token}/load-response", json={"email": "f@x.com", "password": "p"}).status_code == 200
 

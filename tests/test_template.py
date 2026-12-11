@@ -90,7 +90,7 @@ def test_template_flow_locks_import_consolidate_reparse():
     data[0][0]["value"] = "HACK"
     data[2][0]["value"] = "改名基金"
     data.append([{"value": "自行新增基金"}, {"value": "5"}])
-    assert c.post(f"/api/fill/{token}/submit", json={"data": data, "email": "f@x.com"}).status_code == 200
+    assert c.post(f"/api/fill/{token}/submit", json={"data": data, "email": "f@x.com", "password": "p"}).status_code == 200
     stored = main.response_store[sid][0]["data"]
     assert stored[0][0]["value"] == "基金名稱" and stored[2][0]["value"] == "甲基金"
     assert stored[2][1]["value"] == "100"                               # respondent input kept

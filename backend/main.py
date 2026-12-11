@@ -2129,6 +2129,10 @@ async def submit_fill(token: str, request: Request, payload: SubmitRequest):
     payload.data = _enforce_template_locks(_template(sessions[session_id]), payload.data)
 
     respondent_email = payload.email.strip().lower() if payload.email else ""
+    # Email identifies a record that can be modified later, so it must come with a password;
+    # otherwise anyone who knows the Email could overwrite the record (and set a password to lock the owner out)
+    if respondent_email and not payload.password:
+        raise HTTPException(status_code=400, detail="填寫 Email 時必須設定填表密碼")
     lock_key = f"fill:{session_id}:{respondent_email}" if respondent_email else ""
 
     # Pre-check existing respondent password before hashing new password
@@ -2139,6 +2143,9 @@ async def submit_fill(token: str, request: Request, payload: SubmitRequest):
                 existing_hash = r.get("password_hash") or ""
                 break
 
+    if existing_hash == "":
+        # Legacy record submitted without a password: nobody can prove ownership, so it can't be changed online
+        raise HTTPException(status_code=403, detail="此 Email 的填表紀錄未設定密碼，無法線上修改，請聯絡承辦人。")
     if existing_hash:
         _check_pwd_lockout(lock_key)
         if not payload.password or not await run_in_threadpool(_verify_password, payload.password, existing_hash):
@@ -2166,8 +2173,8 @@ async def submit_fill(token: str, request: Request, payload: SubmitRequest):
                     break
 
         if existing_resp:
-            if existing_resp.get("password_hash") and not existing_hash:
-                # Concurrent submission attached a password while we were hashing
+            if not existing_hash or existing_resp.get("password_hash") != existing_hash:
+                # Record appeared or changed while we were hashing; only the verified owner may overwrite
                 raise HTTPException(
                     status_code=403,
                     detail="此 Email 已有填表紀錄。如欲修改，請輸入您當初設定的填表密碼。"
@@ -2177,8 +2184,6 @@ async def submit_fill(token: str, request: Request, payload: SubmitRequest):
             existing_resp["email"] = respondent_email
             existing_resp["modified"] = True
             existing_resp["modified_at"] = datetime.now().isoformat()
-            if password_hash and not existing_resp.get("password_hash"):
-                existing_resp["password_hash"] = password_hash
             _save_persist("response_store")
 
             return {
